@@ -1,7 +1,7 @@
 /**
  * Photon Service
- * Fast address autocomplete using Photon API + Static Ratlam Addresses
- * https://photon.komoot.io/
+ * Address autocomplete using Photon API + optional static addresses
+ * Biased by selected city (no longer locked to Ratlam only)
  */
 
 import axios from "axios";
@@ -11,7 +11,7 @@ import * as path from "path";
 
 interface PhotonFeature {
   geometry: {
-    coordinates: [number, number]; // [lon, lat]
+    coordinates: [number, number];
     type: string;
   };
   properties: {
@@ -48,7 +48,7 @@ interface AutocompleteSuggestion {
     postcode?: string;
     country?: string;
   };
-  source?: "static" | "photon" | "nominatim"; // Track data source
+  source?: "static" | "photon" | "nominatim";
 }
 
 interface StaticAddress {
@@ -62,17 +62,23 @@ interface StaticAddress {
   placeIdProvider?: string;
 }
 
-/**
- * Load static Ratlam addresses from JSON file
- */
+/** Approximate city centers for Photon location bias */
+const CITY_CENTERS: Record<string, { lat: number; lon: number }> = {
+  ratlam: { lat: 23.3315, lon: 75.0369 },
+  jaora: { lat: 23.6373, lon: 75.1271 },
+  indore: { lat: 22.7196, lon: 75.8577 },
+  ujjain: { lat: 23.1765, lon: 75.7885 },
+  mandsaur: { lat: 24.0734, lon: 75.0699 },
+  neemuch: { lat: 24.4738, lon: 74.874 },
+};
+
 const loadStaticAddresses = (): StaticAddress[] => {
   try {
-    // Try multiple paths for different deployment environments
     const possiblePaths = [
-      path.join(__dirname, "../../data/ratlam-addresses.json"), // Local development
-      path.join(process.cwd(), "data/ratlam-addresses.json"), // Vercel/serverless
-      path.join(process.cwd(), "backend/data/ratlam-addresses.json"), // Monorepo
-      path.join(__dirname, "../data/ratlam-addresses.json"), // Compiled dist
+      path.join(__dirname, "../../data/ratlam-addresses.json"),
+      path.join(process.cwd(), "data/ratlam-addresses.json"),
+      path.join(process.cwd(), "backend/data/ratlam-addresses.json"),
+      path.join(__dirname, "../data/ratlam-addresses.json"),
     ];
 
     for (const filePath of possiblePaths) {
@@ -81,8 +87,8 @@ const loadStaticAddresses = (): StaticAddress[] => {
           const fileContent = fs.readFileSync(filePath, "utf-8");
           return JSON.parse(fileContent) as StaticAddress[];
         }
-      } catch (err) {
-        // Continue to next path
+      } catch {
+        /* try next */
       }
     }
 
@@ -94,61 +100,52 @@ const loadStaticAddresses = (): StaticAddress[] => {
   }
 };
 
-/**
- * Search static addresses by query
- */
 const searchStaticAddresses = (
   query: string,
   staticAddresses: StaticAddress[],
-  limit: number = 5
+  limit: number = 5,
+  city?: string
 ): AutocompleteSuggestion[] => {
+  const cityLower = city?.trim().toLowerCase();
+  const scoped = cityLower
+    ? staticAddresses.filter((a) => a.city?.toLowerCase().includes(cityLower))
+    : staticAddresses;
+
   if (!query || query.trim().length === 0) {
-    return staticAddresses.slice(0, limit).map((addr) => ({
+    return scoped.slice(0, limit).map((addr) => ({
       displayName: addr.address,
       coordinates: { lat: addr.latitude, lon: addr.longitude },
       address: {
         name: addr.title || addr.address.split(",")[0] || "",
         city: addr.city,
         state: "Madhya Pradesh",
-        postcode: "457001",
+        postcode: "",
       },
-      source: "static",
+      source: "static" as const,
     }));
   }
 
   const queryLower = query.toLowerCase().trim();
   const matches: { address: StaticAddress; score: number }[] = [];
 
-  for (const addr of staticAddresses) {
+  for (const addr of scoped) {
     let score = 0;
     const titleLower = (addr.title || "").toLowerCase();
     const addressLower = addr.address.toLowerCase();
 
-    // Exact title match
-    if (titleLower.includes(queryLower)) {
-      score += 100;
-    } else if (titleLower.startsWith(queryLower)) {
-      score += 80;
-    }
+    if (titleLower.includes(queryLower)) score += 100;
+    else if (titleLower.startsWith(queryLower)) score += 80;
+    if (addressLower.includes(queryLower)) score += 50;
 
-    // Address match
-    if (addressLower.includes(queryLower)) {
-      score += 50;
-    }
-
-    // Partial word match
     const queryWords = queryLower.split(/\s+/);
     queryWords.forEach((word) => {
       if (titleLower.includes(word)) score += 20;
       if (addressLower.includes(word)) score += 10;
     });
 
-    if (score > 0) {
-      matches.push({ address: addr, score });
-    }
+    if (score > 0) matches.push({ address: addr, score });
   }
 
-  // Sort by score (highest first) and return top matches
   return matches
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
@@ -162,135 +159,129 @@ const searchStaticAddresses = (
         name: match.address.title || match.address.address.split(",")[0] || "",
         city: match.address.city,
         state: "Madhya Pradesh",
-        postcode: "457001",
+        postcode: "",
       },
-      source: "static",
+      source: "static" as const,
     }));
 };
 
+const matchesCity = (feature: PhotonFeature, city?: string): boolean => {
+  if (!city?.trim()) return true;
+  const cityLower = city.trim().toLowerCase();
+  const props = feature.properties;
+  const hay = [
+    props.city,
+    props.state,
+    props.name,
+    props.street,
+    props.road,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(cityLower);
+};
+
 /**
- * Get address autocomplete suggestions from Static Data + Photon API
+ * Get address autocomplete suggestions, optionally biased to a service city
  */
 export const getAutocompleteSuggestions = async (
   query: string,
-  limit: number = 5
+  limit: number = 5,
+  city?: string
 ): Promise<AutocompleteSuggestion[]> => {
   try {
-    // Check cache first (5 min TTL)
-    const cacheKey = `photon:${query}:${limit}`;
+    const cityKey = city?.trim() || "";
+    const cacheKey = `photon:${query}:${limit}:${cityKey}`;
     const cached = cacheService.get<AutocompleteSuggestion[]>(cacheKey);
-    if (cached) {
-      return cached;
-    }
+    if (cached) return cached;
 
     if (!query || query.trim().length === 0) {
-      // Return top static addresses if no query
       const staticAddresses = loadStaticAddresses();
-      return searchStaticAddresses("", staticAddresses, limit);
+      return searchStaticAddresses("", staticAddresses, limit, city);
     }
 
-    // Load static addresses
     const staticAddresses = loadStaticAddresses();
-    const staticResults = searchStaticAddresses(query, staticAddresses, limit);
+    const staticResults = searchStaticAddresses(
+      query,
+      staticAddresses,
+      limit,
+      city
+    );
 
-    // Combine results: static first (priority), then Photon
-    const allResults: AutocompleteSuggestion[] = [...staticResults];
-
-    // Only fetch from Photon if we need more results
-    const remainingLimit = limit - staticResults.length;
+    const remainingLimit = Math.max(0, limit - staticResults.length);
     let photonResults: AutocompleteSuggestion[] = [];
 
     if (remainingLimit > 0) {
       try {
-        // Append "Ratlam" to query to prioritize Ratlam addresses
-        const queryWithCity = `${query.trim()} Ratlam`;
+        const queryWithCity = cityKey
+          ? `${query.trim()} ${cityKey}`
+          : query.trim();
 
-        // Ratlam coordinates (approximate center)
-        const ratlamLat = 23.3315;
-        const ratlamLon = 75.0369;
+        const center = cityKey
+          ? CITY_CENTERS[cityKey.toLowerCase()]
+          : undefined;
 
-        // Photon API endpoint
-        const url = `https://photon.komoot.io/api/`;
-        const params: any = {
+        const params: Record<string, string> = {
           q: queryWithCity,
-          limit: (remainingLimit * 3).toString(), // Get more results to filter from
+          limit: String(Math.max(remainingLimit * 4, 10)),
           lang: "en",
-          lat: ratlamLat.toString(), // Location bias: prioritize results near Ratlam
-          lon: ratlamLon.toString(),
         };
+        if (center) {
+          params.lat = String(center.lat);
+          params.lon = String(center.lon);
+        }
 
-        const response = await axios.get<PhotonResponse>(url, { params });
+        const response = await axios.get<PhotonResponse>(
+          "https://photon.komoot.io/api/",
+          { params, timeout: 8000 }
+        );
 
-        if (response.data && response.data.features) {
-          // Transform Photon response to our format and filter for Ratlam only
-          photonResults = response.data.features
-            .filter((feature) => {
-              // Only include features with coordinates
-              if (!feature.geometry?.coordinates) return false;
-              
-              // Filter: Only include addresses in Ratlam (strict filtering)
-              const city = feature.properties.city?.toLowerCase() || "";
-              const state = feature.properties.state?.toLowerCase() || "";
-              const name = feature.properties.name?.toLowerCase() || "";
-              const postcode = feature.properties.postcode || "";
-              
-              // Check if explicitly mentions "ratlam" in city, state, or name
-              const hasRatlam = 
-                city.includes("ratlam") || 
-                state.includes("ratlam") ||
-                name.includes("ratlam");
-              
-              // Ratlam PIN codes start with 457 (e.g., 457001, 457002, etc.)
-              const isRatlamPinCode = postcode.startsWith("457");
-              
-              // Only include if explicitly mentions Ratlam or has Ratlam PIN code
-              return hasRatlam || isRatlamPinCode;
-            })
-            .slice(0, remainingLimit)
-            .map((feature) => {
-              const [lon, lat] = feature.geometry.coordinates;
-              const props = feature.properties;
+        if (response.data?.features) {
+          const preferred = response.data.features.filter(
+            (f) => f.geometry?.coordinates && matchesCity(f, cityKey)
+          );
+          const fallback = response.data.features.filter(
+            (f) => f.geometry?.coordinates && !matchesCity(f, cityKey)
+          );
+          const ordered = [...preferred, ...fallback].slice(0, remainingLimit);
 
-              // Build display name
-              const parts: string[] = [];
-              if (props.name) parts.push(props.name);
-              if (props.street && props.housenumber) {
-                parts.push(`${props.housenumber} ${props.street}`);
-              } else if (props.street) {
-                parts.push(props.street);
-              }
-              if (props.city) parts.push(props.city);
-              if (props.state) parts.push(props.state);
-              if (props.postcode) parts.push(props.postcode);
+          photonResults = ordered.map((feature) => {
+            const [lon, lat] = feature.geometry.coordinates;
+            const props = feature.properties;
+            const parts: string[] = [];
+            if (props.name) parts.push(props.name);
+            if (props.street && props.housenumber) {
+              parts.push(`${props.housenumber} ${props.street}`);
+            } else if (props.street) {
+              parts.push(props.street);
+            }
+            if (props.city) parts.push(props.city);
+            if (props.state) parts.push(props.state);
+            if (props.postcode) parts.push(props.postcode);
 
-              const displayName = parts.join(", ") || props.name || "Unknown Location";
-
-              return {
-                displayName,
-                coordinates: { lat, lon },
-                address: {
-                  name: props.name || "",
-                  street: props.street || props.road,
-                  houseNumber: props.housenumber,
-                  city: props.city,
-                  state: props.state,
-                  postcode: props.postcode,
-                  country: props.country,
-                },
-                source: "photon",
-              };
-            });
+            return {
+              displayName: parts.join(", ") || props.name || "Unknown Location",
+              coordinates: { lat, lon },
+              address: {
+                name: props.name || "",
+                street: props.street || props.road,
+                houseNumber: props.housenumber,
+                city: props.city || cityKey || undefined,
+                state: props.state,
+                postcode: props.postcode,
+                country: props.country,
+              },
+              source: "photon" as const,
+            };
+          });
         }
       } catch (error: any) {
         console.error("Error fetching Photon results:", error.message);
-        // Continue with static results only
       }
     }
 
-    // Combine: static first, then Photon results
     const suggestions = [...staticResults, ...photonResults].slice(0, limit);
-
-    // Remove duplicates based on coordinates (within 50 meters)
     const uniqueSuggestions: AutocompleteSuggestion[] = [];
     const seenCoords = new Set<string>();
 
@@ -302,13 +293,174 @@ export const getAutocompleteSuggestions = async (
       }
     }
 
-    // Cache the results
-    cacheService.set(cacheKey, uniqueSuggestions, 300); // 5 minutes
-
+    cacheService.set(cacheKey, uniqueSuggestions, 300);
     return uniqueSuggestions;
   } catch (error: any) {
     console.error("Error fetching Photon autocomplete:", error.message);
     throw new Error("Failed to fetch address suggestions");
+  }
+};
+
+/**
+ * Nominatim (OSM) reverse geocode — free fallback when Google Geocoding API is unavailable
+ */
+export const nominatimReverseGeocode = async (
+  lat: number,
+  lon: number
+): Promise<{
+  name: string;
+  houseNumber?: string;
+  street?: string;
+  address: string;
+  city: string;
+  state: string;
+  pincode: string;
+  coordinates: { lat: number; lon: number };
+} | null> => {
+  const cacheKey = `nominatim:rev:${lat.toFixed(5)}:${lon.toFixed(5)}`;
+  const cached = cacheService.get<any>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const { data } = await axios.get("https://nominatim.openstreetmap.org/reverse", {
+      params: {
+        lat,
+        lon,
+        format: "json",
+        addressdetails: 1,
+        "accept-language": "en",
+      },
+      timeout: 8000,
+      headers: { "User-Agent": "ParcelWallah/1.0 (delivery app)" },
+    });
+
+    if (!data?.display_name) return null;
+
+    const a: Record<string, string> = data.address || {};
+    const result = {
+      name:
+        a.amenity ||
+        a.shop ||
+        a.building ||
+        a.hotel ||
+        data.display_name.split(",")[0].trim(),
+      houseNumber: a.house_number || undefined,
+      street: a.road || a.footway || a.pedestrian || undefined,
+      address: data.display_name,
+      city: a.city || a.town || a.village || a.county || "",
+      state: a.state || "",
+      pincode: a.postcode || "",
+      coordinates: { lat, lon },
+    };
+
+    cacheService.set(cacheKey, result, 600);
+    return result;
+  } catch (e: any) {
+    console.error("[Nominatim] reverse geocode failed:", e.message);
+    return null;
+  }
+};
+
+export type IndiaCitySuggestion = {
+  id: string;
+  name: string;
+  state?: string;
+  country?: string;
+  lat?: number;
+  lon?: number;
+};
+
+/**
+ * Debounced city search across India (Photon)
+ * GET /map/cities/autocomplete?q=
+ */
+export const searchIndiaCities = async (
+  query: string,
+  limit: number = 10
+): Promise<IndiaCitySuggestion[]> => {
+  const q = query.trim();
+  if (q.length < 2) return [];
+
+  const cacheKey = `india-cities:${q.toLowerCase()}:${limit}`;
+  const cached = cacheService.get<IndiaCitySuggestion[]>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const response = await axios.get<PhotonResponse>(
+      "https://photon.komoot.io/api/",
+      {
+        params: {
+          q: `${q}, India`,
+          limit: String(Math.max(limit * 3, 15)),
+          lang: "en",
+          // Bias toward India
+          lat: "22.9734",
+          lon: "78.6569",
+        },
+        timeout: 8000,
+      }
+    );
+
+    const placeTypes = new Set([
+      "city",
+      "town",
+      "village",
+      "hamlet",
+      "municipality",
+      "county",
+      "state",
+      "district",
+    ]);
+
+    const seen = new Set<string>();
+    const results: IndiaCitySuggestion[] = [];
+
+    for (const feature of response.data?.features || []) {
+      const props = feature.properties || {};
+      const country = (props.country || "").toLowerCase();
+      const name = (props.name || "").trim();
+      if (!name || name.length < 2) continue;
+
+      const osmValue = (props.osm_value || "").toLowerCase();
+
+      const looksLikePlace =
+        placeTypes.has(osmValue) ||
+        (!props.street && !props.housenumber && !props.road);
+
+      if (!looksLikePlace) continue;
+
+      if (
+        props.country &&
+        !country.includes("india") &&
+        country !== "in" &&
+        !country.includes("भारत")
+      ) {
+        continue;
+      }
+
+      const state = props.state || "";
+      const key = `${name.toLowerCase()}|${state.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const [lon, lat] = feature.geometry?.coordinates || [];
+      results.push({
+        id: key,
+        name,
+        state: state || undefined,
+        country: props.country || "India",
+        lat: typeof lat === "number" ? lat : undefined,
+        lon: typeof lon === "number" ? lon : undefined,
+      });
+
+      if (results.length >= limit) break;
+    }
+
+    cacheService.set(cacheKey, results, 600);
+    return results;
+  } catch (error: any) {
+    console.error("Error searching India cities:", error.message);
+    throw new Error("Failed to search cities");
   }
 };
 

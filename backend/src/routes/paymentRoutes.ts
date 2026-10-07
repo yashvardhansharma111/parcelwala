@@ -1,6 +1,6 @@
 /**
  * Payment Routes
- * Defines routes for payment operations
+ * Defines routes for PayU payment operations
  */
 
 import { Router } from "express";
@@ -9,35 +9,32 @@ import { authenticate } from "../middleware/authMiddleware";
 
 const router = Router();
 
-/**
- * Create payment page (requires authentication)
- * POST /payments/create
- */
+// ── Authenticated ────────────────────────────────────────────────────────────
+
+/** Initiate payment — stores PayU params, returns checkout URL */
 router.post("/create", authenticate, paymentController.createPaymentPage);
 
-/**
- * Check payment status (requires authentication)
- * POST /payments/status
- */
+/** Check payment status (called by app when it resumes from browser) */
 router.post("/status", authenticate, paymentController.checkPaymentStatus);
 
-/**
- * Payment webhook/callback (public endpoint, no auth required)
- * POST /payments/webhook
- */
-router.post("/webhook", paymentController.handleWebhook);
+// ── Public ───────────────────────────────────────────────────────────────────
 
-/**
- * Payment success redirect (public endpoint)
- * GET /payments/success
- */
+/** Serve PayU auto-submit form — browser opens this, form POSTs to PayU */
+router.get("/payu-checkout", paymentController.payuCheckout);
+
+/** PayU success redirect (PayU POSTs here after successful payment) */
+router.post("/payu-success", paymentController.payuSuccess);
+
+/** PayU failure redirect (PayU POSTs here after failed/cancelled payment) */
+router.post("/payu-failed", paymentController.payuFailed);
+
+/** App success screen calls this GET to retrieve bookingId by merchantRefId */
 router.get("/success", paymentController.paymentSuccess);
 
-/**
- * Payment failed redirect (public endpoint)
- * GET /payments/failed
- */
+/** App failed screen redirect */
 router.get("/failed", paymentController.paymentFailed);
 
-export default router;
+/** Legacy webhook endpoint — not used by PayU, kept for backward compat */
+router.post("/webhook", paymentController.handleWebhook);
 
+export default router;

@@ -31,25 +31,39 @@ export const ENV = {
   // Admin
   ADMIN_PHONE_NUMBER: process.env.ADMIN_PHONE_NUMBER || "+918462044151",
 
-  // Paygic Payment Gateway
-  PAYGIC_MID: process.env.PAYGIC_MID || "FINNPAYS",
-  PAYGIC_TOKEN: process.env.PAYGIC_TOKEN || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJtaWQiOiJGSU5OUEFZUyIsIl9pZCI6IjY3Njk2MGI0ODJlNTk0MzMyMzYxMTJjOSIsImlhdCI6MTc2Mjk2MzE1NX0.M72W88k0YF126RtkQMN2d9S_UhJaodUoznZLAZsTqxU",
-  PAYGIC_BASE_URL: process.env.PAYGIC_BASE_URL || "https://server.paygic.in/api/v2",
-  PAYGIC_SUCCESS_URL: process.env.PAYGIC_SUCCESS_URL || "",
-  PAYGIC_FAILED_URL: process.env.PAYGIC_FAILED_URL || "",
+  // PayU Payment Gateway
+  PAYU_KEY: process.env.PAYU_KEY || "",
+  PAYU_SALT: process.env.PAYU_SALT || "",
+  // Production: https://secure.payu.in/_payment  |  Test: https://test.payu.in/_payment
+  PAYU_BASE_URL: process.env.PAYU_BASE_URL || "https://secure.payu.in/_payment",
+  // Public backend base URL — used to build the payu-checkout and callback URLs
+  BACKEND_URL: process.env.BACKEND_URL || "",
+
+  // Cgpey KYC Verification
+  CGPEY_MERCHANT_ID: process.env.CGPEY_MERCHANT_ID || "",
+  CGPEY_API_KEY: process.env.CGPEY_API_KEY || "",
+  CGPEY_SECRET_KEY: process.env.CGPEY_SECRET_KEY || "",
 
   // OneSignal Push Notifications
   ONESIGNAL_APP_ID: process.env.ONESIGNAL_APP_ID || "c7f1124b-786d-475c-b94c-1c62ed315197",
   ONESIGNAL_REST_API_KEY: process.env.ONESIGNAL_REST_API_KEY || "",
+
+  // Google Places / Geocoding (server key — enable Places API + Geocoding API)
+  GOOGLE_MAPS_API_KEY:
+    process.env.GOOGLE_MAPS_API_KEY ||
+    process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ||
+    "",
 };
 
 // Log environment variable status (without exposing sensitive values)
 console.log(`✅ Environment loaded for: ${ENV.NODE_ENV}`);
-console.log(`🔐 Paygic MID configured: ${ENV.PAYGIC_MID ? "Yes" : "No"} (${ENV.PAYGIC_MID})`);
-console.log(`🔐 Paygic Token configured: ${ENV.PAYGIC_TOKEN ? "Yes" : "No"}`);
-console.log(`🔐 Paygic Token loaded from .env: ${process.env.PAYGIC_TOKEN ? "Yes" : "No (using default)"}`);
-if (ENV.PAYGIC_TOKEN) {
-  const tokenPreview = `${ENV.PAYGIC_TOKEN.substring(0, 20)}...${ENV.PAYGIC_TOKEN.substring(ENV.PAYGIC_TOKEN.length - 10)}`;
-  console.log(`🔐 Paygic Token preview: ${tokenPreview} (length: ${ENV.PAYGIC_TOKEN.length})`);
-}
+console.log(`🔐 PayU KEY configured: ${ENV.PAYU_KEY ? "Yes" : "No"}`);
+console.log(`🔐 PayU SALT configured: ${ENV.PAYU_SALT ? "Yes" : "No"}`);
+console.log(`🌐 PayU BASE URL: ${ENV.PAYU_BASE_URL}`);
+console.log(`🌐 Backend URL: ${ENV.BACKEND_URL || "(not set — will use request host)"}`);
 console.log(`📱 Renflair API Key configured: ${ENV.RENFLAIR_API_KEY ? "Yes" : "No"}`);
+console.log(
+  `🗺️ Google Places key configured: ${ENV.GOOGLE_MAPS_API_KEY ? "Yes" : "No (using Photon fallback)"}`
+);
+console.log(`🪪 Cgpey KYC configured: ${ENV.CGPEY_API_KEY ? "Yes" : "No"}`);
+

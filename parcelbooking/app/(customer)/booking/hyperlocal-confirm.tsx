@@ -11,6 +11,8 @@ import {
   Alert,
   TouchableOpacity,
   ActivityIndicator,
+  Image,
+  TextInput,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { Feather } from "@expo/vector-icons";
@@ -22,12 +24,6 @@ import { useBooking } from "../../../hooks/useBooking";
 import { useBookingDraftStore } from "../../../store/bookingDraftStore";
 import { calculateFare } from "../../../services/addressService";
 
-const CATEGORIES = ["Documents", "Food", "Electronics", "Clothes", "Others"];
-const WEIGHTS = [
-  { label: "Up to 1 kg", value: 1 },
-  { label: "1–5 kg", value: 3 },
-];
-
 type FareResult = {
   distanceInKm: number;
   baseFare: number;
@@ -37,11 +33,13 @@ type FareResult = {
   totalFare: number;
   finalFare?: number;
   discountAmount?: number;
+  couponApplied?: { code: string; discountAmount: number };
 };
 
 export default function HyperlocalConfirmScreen() {
   const router = useRouter();
   const { createBooking, loading } = useBooking();
+  const senderLocation = useBookingDraftStore((s) => s.senderLocation);
   const pickup = useBookingDraftStore((s) => s.pickup);
   const pickupCoords = useBookingDraftStore((s) => s.pickupCoords);
   const drop = useBookingDraftStore((s) => s.drop);
@@ -54,10 +52,21 @@ export default function HyperlocalConfirmScreen() {
 
   const [fare, setFare] = useState<FareResult | null>(null);
   const [loadingFare, setLoadingFare] = useState(false);
-  const [category, setCategory] = useState(
-    parcelDetails.type === "Package" ? "Others" : parcelDetails.type || "Others"
+
+  // Coupons apply to C2C too. The fare endpoint does the validation and returns
+  // the discounted amount, so the code is just another input to the quote rather
+  // than something this screen computes.
+  const couponCode = useBookingDraftStore((s) => s.couponCode);
+  const setCouponCode = useBookingDraftStore((s) => s.setCouponCode);
+  const [couponInput, setCouponInput] = useState(couponCode);
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [appliedCode, setAppliedCode] = useState<string | null>(
+    couponCode || null
   );
-  const [weight, setWeight] = useState(parcelDetails.weight || 1);
+  // No longer asked at booking — one bike covers everything we carry, so these
+  // just hold defaults to satisfy the fare call and the booking payload.
+  const category = "Others";
+  const weight = parcelDetails.weight || 1;
 
   useEffect(() => {
     if (!pickupCoords || !dropCoords) {
@@ -95,12 +104,19 @@ export default function HyperlocalConfirmScreen() {
           weight,
           pickup.pincode || undefined,
           drop.pincode || undefined,
-          undefined,
+          appliedCode || undefined,
           pickup.city,
           drop.city,
           parcelDetails.type
         );
         setFare(result);
+        // The server is the authority on whether a code is usable — a first-order
+        // coupon on a second order comes back with no discount applied.
+        if (appliedCode && !result.couponApplied) {
+          setCouponError("This coupon isn't valid for this order");
+          setAppliedCode(null);
+          setCouponCode("");
+        }
       } catch {
         setFare(null);
       } finally {
@@ -108,7 +124,25 @@ export default function HyperlocalConfirmScreen() {
       }
     };
     run();
-  }, [pickupCoords, dropCoords, weight, category, pickup.city, drop.city]);
+  }, [pickupCoords, dropCoords, weight, category, pickup.city, drop.city, appliedCode]);
+
+  const applyCoupon = () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) {
+      setCouponError("Enter a coupon code");
+      return;
+    }
+    setCouponError(null);
+    setCouponCode(code);
+    setAppliedCode(code); // re-runs the fare effect, which validates it
+  };
+
+  const removeCoupon = () => {
+    setCouponInput("");
+    setCouponCode("");
+    setAppliedCode(null);
+    setCouponError(null);
+  };
 
   const handleBook = async () => {
     if (!pickupCoords || !dropCoords || !fare) {
@@ -139,6 +173,9 @@ export default function HyperlocalConfirmScreen() {
           fare: finalFare,
           paymentMethod: "cod",
           deliveryType: "sameDay",
+          senderLocation: senderLocation || undefined,
+          serviceType: "hyperlocal",
+          couponCode: appliedCode || undefined,
         });
         resetDraft();
         router.replace({
@@ -156,6 +193,7 @@ export default function HyperlocalConfirmScreen() {
               fare: finalFare,
               paymentMethod: "online",
               deliveryType: "sameDay",
+              couponCode: appliedCode || undefined,
             }),
           },
         } as any);
@@ -210,71 +248,83 @@ export default function HyperlocalConfirmScreen() {
           </View>
         )}
 
-        <Text style={styles.section}>Parcel category</Text>
-        <View style={styles.chips}>
-          {CATEGORIES.map((c) => (
-            <TouchableOpacity
-              key={c}
-              style={[styles.chip, category === c && styles.chipOn]}
-              onPress={() => setCategory(c)}
-            >
-              <Text style={[styles.chipText, category === c && styles.chipTextOn]}>
-                {c}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <Text style={styles.section}>Approx. weight</Text>
-        <View style={styles.chips}>
-          {WEIGHTS.map((w) => (
-            <TouchableOpacity
-              key={w.value}
-              style={[styles.chip, weight === w.value && styles.chipOn]}
-              onPress={() => setWeight(w.value)}
-            >
-              <Text
-                style={[styles.chipText, weight === w.value && styles.chipTextOn]}
-              >
-                {w.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
         <View style={styles.card}>
           <Text style={styles.section}>Pickup & Drop</Text>
           <Text style={styles.addr}>🟢 {pickup.address}</Text>
           <Text style={[styles.addr, { marginTop: 8 }]}>🟠 {drop.address}</Text>
         </View>
 
-        <View style={styles.card}>
-          <Text style={styles.section}>Fare details</Text>
-          {loadingFare ? (
-            <ActivityIndicator color={colors.primary} />
-          ) : fare ? (
-            <>
-              <Row label="Base fare" value={`₹${fare.baseFare}`} />
-              {!!fare.perKmCharge && (
-                <Row
-                  label={`Distance (${fare.distanceInKm.toFixed(1)} km)`}
-                  value={`₹${fare.perKmCharge}`}
-                />
-              )}
-              {!!fare.handlingFee && (
-                <Row label="Handling" value={`₹${fare.handlingFee}`} />
-              )}
-              <View style={styles.totalRow}>
-                <Text style={styles.totalLabel}>Total Fare</Text>
-                <Text style={styles.totalValue}>
-                  ₹{fare.finalFare ?? fare.totalFare}
-                </Text>
+        {/* Single total, no line items — bike is the only option we run. */}
+        <View style={styles.vehicleCard}>
+          <View style={styles.vehicleIconWrap}>
+            <Image
+              source={require("../../../assets/images/motorbike.png")}
+              style={styles.vehicleIcon}
+              resizeMode="contain"
+            />
+          </View>
+          <View style={{ flex: 1 }}>
+            <View style={styles.vehicleTitleRow}>
+              <Text style={styles.vehicleTitle}>Bike Delivery</Text>
+              <View style={styles.fastestPill}>
+                <Text style={styles.fastestPillText}>FASTEST</Text>
               </View>
-            </>
-          ) : (
-            <Text style={styles.muted}>Unable to estimate fare</Text>
-          )}
+            </View>
+            <Text style={styles.vehicleSub}>Up to 20 kg parcel</Text>
+            <Text style={styles.vehicleMeta}>
+              {fare?.distanceInKm != null ? `${fare.distanceInKm.toFixed(1)} km · ` : ""}
+              Door to Door Delivery
+            </Text>
+          </View>
+          <View style={styles.vehiclePriceCol}>
+            {loadingFare ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : fare ? (
+              <Text style={styles.vehiclePrice}>
+                ₹{fare.finalFare ?? fare.totalFare}
+              </Text>
+            ) : (
+              <Text style={styles.muted}>—</Text>
+            )}
+          </View>
         </View>
+
+        <Text style={styles.section}>Coupon</Text>
+        {fare?.couponApplied ? (
+          <View style={styles.couponApplied}>
+            <Feather name="check-circle" size={16} color="#15803D" />
+            <Text style={styles.couponAppliedText}>
+              {fare.couponApplied.code} applied — you save ₹
+              {fare.couponApplied.discountAmount}
+            </Text>
+            <TouchableOpacity onPress={removeCoupon} hitSlop={8}>
+              <Text style={styles.couponRemove}>Remove</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={styles.couponRow}>
+            <TextInput
+              style={styles.couponInput}
+              placeholder="Enter coupon code"
+              placeholderTextColor={colors.textLight}
+              autoCapitalize="characters"
+              value={couponInput}
+              onChangeText={(t) => {
+                setCouponInput(t);
+                if (couponError) setCouponError(null);
+              }}
+              editable={!loadingFare}
+            />
+            <TouchableOpacity
+              style={[styles.couponBtn, loadingFare && { opacity: 0.6 }]}
+              onPress={applyCoupon}
+              disabled={loadingFare}
+            >
+              <Text style={styles.couponBtnText}>Apply</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+        {couponError ? <Text style={styles.couponError}>{couponError}</Text> : null}
 
         <Text style={styles.section}>Payment</Text>
         <View style={styles.payRow}>
@@ -326,6 +376,69 @@ function Row({ label, value }: { label: string; value: string }) {
 }
 
 const styles = StyleSheet.create({
+  couponRow: { flexDirection: "row", gap: 8, alignItems: "center" },
+  couponInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: colors.text,
+    backgroundColor: "#fff",
+  },
+  couponBtn: {
+    backgroundColor: colors.primary,
+    borderRadius: 10,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+  },
+  couponBtnText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  couponApplied: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#F0FDF4",
+    borderWidth: 1,
+    borderColor: "#BBF7D0",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  couponAppliedText: { flex: 1, color: "#15803D", fontSize: 13, fontWeight: "600" },
+  couponRemove: { color: colors.textSecondary, fontSize: 12, fontWeight: "700" },
+  couponError: { color: "#DC2626", fontSize: 12, marginTop: 6 },
+
+  vehicleCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    backgroundColor: "#F5F9FF",
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: colors.primary,
+    padding: 14,
+    marginBottom: 12,
+  },
+  vehicleIconWrap: {
+    width: 56, height: 56, borderRadius: 14,
+    backgroundColor: colors.background,
+    alignItems: "center", justifyContent: "center",
+  },
+  vehicleIcon: { width: 36, height: 36, tintColor: colors.primary },
+  vehicleTitleRow: { flexDirection: "row", alignItems: "center", gap: 7 },
+  vehicleTitle: { fontSize: 16, fontWeight: "800", color: colors.text },
+  fastestPill: {
+    backgroundColor: "#D6F5E3",
+    paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5,
+  },
+  fastestPillText: { fontSize: 9, fontWeight: "800", color: "#0F7B45" },
+  vehicleSub: { fontSize: 12, color: colors.textSecondary, marginTop: 3 },
+  vehicleMeta: { fontSize: 11, color: colors.textLight, marginTop: 3 },
+  vehiclePriceCol: { alignItems: "flex-end" },
+  vehiclePrice: { fontSize: 20, fontWeight: "800", color: colors.text },
+
   root: { flex: 1, backgroundColor: colors.background },
   content: { padding: 16, paddingBottom: 40 },
   mapWrap: {

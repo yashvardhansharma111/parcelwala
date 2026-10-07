@@ -4,15 +4,20 @@
  */
 
 import { Request, Response, NextFunction } from "express";
-import { getAutocompleteSuggestions } from "../services/photonService";
-import { getAddressDetails } from "../services/nominatimService";
+import {
+  isGooglePlacesConfigured,
+  googleAddressAutocomplete,
+  googleCityAutocomplete,
+  googlePlaceDetails,
+  googleReverseGeocode,
+} from "../services/googlePlacesService";
 import { calculateDistance } from "../services/distanceService";
 import { calculateFare, getPricingSettings, updatePricingSettings } from "../services/pricingService";
 import { createError } from "../utils/errorHandler";
 
 /**
- * Get address autocomplete suggestions
- * GET /map/autocomplete?q=<query>
+ * Get address autocomplete suggestions via Google Places
+ * GET /map/autocomplete?q=<query>&city=<optional>&limit=
  */
 export const getAutocomplete = async (
   req: Request,
@@ -20,18 +25,23 @@ export const getAutocomplete = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { q, limit } = req.query;
+    const { q, limit, city } = req.query;
 
     if (!q || typeof q !== "string") {
       throw createError("Query parameter 'q' is required", 400);
     }
+    if (!isGooglePlacesConfigured()) {
+      throw createError("Google Maps API key is not configured on the server", 503);
+    }
 
-    const limitNum = limit ? parseInt(limit as string, 10) : 5;
-    const suggestions = await getAutocompleteSuggestions(q, limitNum);
+    const limitNum = limit ? parseInt(limit as string, 10) : 8;
+    const cityBias = typeof city === "string" ? city : undefined;
+
+    const suggestions = await googleAddressAutocomplete(q, limitNum, cityBias);
 
     res.json({
       success: true,
-      data: { suggestions },
+      data: { suggestions, provider: "google" },
     });
   } catch (error: any) {
     next(error);
@@ -39,7 +49,79 @@ export const getAutocomplete = async (
 };
 
 /**
- * Get full address details from coordinates
+ * Search cities across India via Google Places
+ * GET /map/cities/autocomplete?q=&limit=
+ */
+export const getCityAutocomplete = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { q, limit } = req.query;
+    if (!q || typeof q !== "string") {
+      throw createError("Query parameter 'q' is required", 400);
+    }
+    if (q.trim().length < 2) {
+      res.json({ success: true, data: { cities: [], provider: "google" } });
+      return;
+    }
+    if (!isGooglePlacesConfigured()) {
+      throw createError("Google Maps API key is not configured on the server", 503);
+    }
+
+    const limitNum = limit ? parseInt(limit as string, 10) : 10;
+    const cities = await googleCityAutocomplete(q, Math.min(limitNum, 20));
+
+    res.json({
+      success: true,
+      data: { cities, provider: "google" },
+    });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Resolve Google place_id → coordinates + structured address
+ * POST /map/place-details  { placeId }
+ */
+export const getPlaceDetails = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { placeId } = req.body;
+    if (!placeId || typeof placeId !== "string") {
+      throw createError("placeId is required", 400);
+    }
+    if (!isGooglePlacesConfigured()) {
+      throw createError("Google Places is not configured on the server", 503);
+    }
+    const details = await googlePlaceDetails(placeId);
+    if (!details) {
+      throw createError("Place not found", 404);
+    }
+    res.json({
+      success: true,
+      data: {
+        suggestion: {
+          displayName: details.displayName,
+          placeId,
+          coordinates: details.coordinates,
+          address: details.address,
+          source: "google",
+        },
+      },
+    });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Reverse geocode coordinates → address via Google Geocoding API
  * POST /map/details
  */
 export const getDetails = async (
@@ -50,11 +132,15 @@ export const getDetails = async (
   try {
     const { lat, lon } = req.body;
 
-    // Convert string numbers to numbers if needed (frontend may send strings)
     const latitude = typeof lat === "string" ? parseFloat(lat) : lat;
     const longitude = typeof lon === "string" ? parseFloat(lon) : lon;
 
-    if (typeof latitude !== "number" || typeof longitude !== "number" || isNaN(latitude) || isNaN(longitude)) {
+    if (
+      typeof latitude !== "number" ||
+      typeof longitude !== "number" ||
+      isNaN(latitude) ||
+      isNaN(longitude)
+    ) {
       throw createError("Latitude and longitude must be valid numbers", 400);
     }
 
@@ -62,7 +148,21 @@ export const getDetails = async (
       throw createError("Invalid coordinates", 400);
     }
 
-    const addressDetails = await getAddressDetails(latitude, longitude);
+    // Try Google Geocoding first; fall back to free Nominatim (OSM) if unavailable or denied
+    let addressDetails: any = null;
+
+    if (isGooglePlacesConfigured()) {
+      addressDetails = await googleReverseGeocode(latitude, longitude);
+    }
+
+    if (!addressDetails) {
+      const { nominatimReverseGeocode } = await import("../services/photonService");
+      addressDetails = await nominatimReverseGeocode(latitude, longitude);
+    }
+
+    if (!addressDetails) {
+      throw createError("Could not resolve address for these coordinates", 404);
+    }
 
     res.json({
       success: true,
@@ -74,10 +174,36 @@ export const getDetails = async (
 };
 
 /**
- * Calculate fare based on pickup/drop locations and weight
+ * Calculate fare based on pickup/drop distance
+ * Formula: Base (≤2km) + ₹8/km after + waiting (optional) + handling (if applicable)
  * POST /map/fare
  */
-const DOCUMENT_FLAT_FARE = 30;
+const GST_RATE = 0.18;
+
+/**
+ * Calculate intercity flat-rate fare based on parcel type and weight.
+ * - Document / Lifafa (envelope): ₹30 flat
+ * - 0–3 kg: ₹50 flat
+ * - 3–5 kg: ₹70 + 18% GST (= ₹83)
+ */
+const calcIntercityFare = (weightInKg: number, parcelType?: string): {
+  baseFare: number; gst: number; totalFare: number; isIntercity: true;
+} => {
+  const type = (parcelType || "").toLowerCase();
+  const isDoc = type === "document" || type === "lifafa";
+  let baseFare: number;
+  let gst = 0;
+
+  if (isDoc) {
+    baseFare = 30;
+  } else if (weightInKg <= 3) {
+    baseFare = 50;
+  } else {
+    baseFare = 80;
+  }
+
+  return { baseFare, gst, totalFare: baseFare + gst, isIntercity: true };
+};
 
 export const calculateBookingFare = async (
   req: Request,
@@ -85,126 +211,88 @@ export const calculateBookingFare = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { pickup, drop, weight, pickupPincode, dropPincode, pickupCity, dropCity, parcelType } = req.body;
+    const {
+      pickup,
+      drop,
+      weight,
+      pickupPincode,
+      dropPincode,
+      waitingMinutes,
+      applyHandlingFee,
+      pickupCity,
+      dropCity,
+      parcelType,
+    } = req.body;
 
-    // Validate weight (Document type can use any weight for flat fare)
+    // Weight is still required for booking rules (max 5kg), not for fare tiers
     if (typeof weight !== "number" || weight <= 0) {
       throw createError("Weight must be a positive number", 400);
     }
 
-    // Document parcel type: flat ₹30 fare (no GST)
-    if (parcelType === "Document") {
-      let finalFare = DOCUMENT_FLAT_FARE;
+    // Intercity: different cities → flat-rate pricing (no distance needed)
+    const normalizeCity = (c?: string) => (c || "").trim().toLowerCase();
+    const isIntercity =
+      normalizeCity(pickupCity) &&
+      normalizeCity(dropCity) &&
+      normalizeCity(pickupCity) !== normalizeCity(dropCity);
+
+    if (isIntercity) {
+      const intercity = calcIntercityFare(weight, parcelType);
+      let finalFare = intercity.totalFare;
       let discountAmount = 0;
       let couponApplied = undefined;
+
       if (req.body.couponCode) {
         const { validateCoupon } = await import("../services/couponService.js");
         try {
-          const couponResult = await validateCoupon(req.body.couponCode, DOCUMENT_FLAT_FARE);
+          const couponResult = await validateCoupon(
+            req.body.couponCode,
+            intercity.totalFare,
+            req.user?.uid
+          );
           if (couponResult.isValid && couponResult.coupon) {
             discountAmount = couponResult.discountAmount;
-            finalFare = Math.max(0, DOCUMENT_FLAT_FARE - discountAmount);
-            couponApplied = {
-              code: couponResult.coupon.code,
-              discountAmount: discountAmount,
-            };
+            finalFare = Math.max(0, intercity.totalFare - discountAmount);
+            couponApplied = { code: couponResult.coupon.code, discountAmount };
           }
         } catch (error) {
           console.error("Coupon validation error:", error);
         }
       }
+
       res.json({
         success: true,
         data: {
           distanceInKm: 0,
-          baseFare: DOCUMENT_FLAT_FARE,
-          gst: 0,
-          totalFare: DOCUMENT_FLAT_FARE,
+          baseFare: intercity.baseFare,
+          baseKmIncluded: 0,
+          extraKm: 0,
+          perKmRate: 0,
+          perKmCharge: 0,
+          waitingMinutes: 0,
+          waitingCharge: 0,
+          handlingFee: 0,
+          gst: intercity.gst,
+          totalFare: intercity.totalFare,
           finalFare,
           discountAmount,
           couponApplied,
+          isIntercity: true,
         },
       });
       return;
     }
 
-    // Check if cities are provided and try to get city route pricing
-    if (pickupCity && dropCity) {
-      const { getCityRoute } = await import("../services/cityService.js");
-      try {
-        // getCityRoute now handles bidirectional matching internally
-        const cityRoute = await getCityRoute(pickupCity.trim(), dropCity.trim());
-
-        if (cityRoute) {
-          console.log(`[Fare Calculation] Found city route: ${pickupCity} -> ${dropCity}, baseFare: ${cityRoute.baseFare}, heavyFare: ${cityRoute.heavyFare}, weight: ${weight}`);
-          // Use city route pricing
-          const gstPercent = cityRoute.gstPercent || 18;
-          let baseFare: number;
-          
-          if (weight <= 3) {
-            baseFare = cityRoute.baseFare;
-          } else if (weight >= 5) {
-            baseFare = cityRoute.heavyFare;
-          } else {
-            // Weight between 3 and 5 kg - use heavy fare (higher tier)
-            baseFare = cityRoute.heavyFare;
-          }
-          
-          const gst = Math.round((baseFare * gstPercent) / 100);
-          const totalFare = baseFare + gst;
-          
-          // Apply coupon if provided
-          let finalFare = totalFare;
-          let discountAmount = 0;
-          let couponApplied = undefined;
-          
-          if (req.body.couponCode) {
-            const { validateCoupon } = await import("../services/couponService.js");
-            try {
-              const couponResult = await validateCoupon(req.body.couponCode, totalFare);
-              if (couponResult.isValid && couponResult.coupon) {
-                discountAmount = couponResult.discountAmount;
-                finalFare = totalFare - discountAmount;
-                couponApplied = {
-                  code: couponResult.coupon.code,
-                  discountAmount: discountAmount,
-                };
-              }
-            } catch (error) {
-              // Coupon validation failed, ignore
-              console.error("Coupon validation error:", error);
-            }
-          }
-          
-          res.json({
-            success: true,
-            data: {
-              distanceInKm: 0, // Not applicable for fixed route pricing
-              baseFare,
-              gst,
-              totalFare,
-              finalFare,
-              discountAmount,
-              couponApplied,
-            },
-          });
-          return;
-        }
-      } catch (error) {
-        console.error("Error getting city route:", error);
-        // Fall through to standard pricing if city route not found
-      }
-    } else {
-      console.log(`[Fare Calculation] No city route check - pickupCity: ${pickupCity}, dropCity: ${dropCity}`);
-    }
-
     let distanceInKm: number;
 
-    // Check if pincodes are provided and same - use 0-40km range (use 20km as average)
-    if (pickupPincode && dropPincode && pickupPincode === dropPincode && pickupPincode.length === 6) {
-      distanceInKm = 20; // Use middle of 0-40km range for same pincode
-    } else if (pickup && drop && typeof pickup.lat === "number" && typeof pickup.lon === "number" && typeof drop.lat === "number" && typeof drop.lon === "number") {
-      // Validate coordinate ranges
+    if (
+      pickup &&
+      drop &&
+      typeof pickup.lat === "number" &&
+      typeof pickup.lon === "number" &&
+      typeof drop.lat === "number" &&
+      typeof drop.lon === "number"
+    ) {
       if (
         pickup.lat < -90 ||
         pickup.lat > 90 ||
@@ -223,45 +311,52 @@ export const calculateBookingFare = async (
         throw createError("Invalid drop coordinates", 400);
       }
 
-      // Calculate distance from coordinates
       distanceInKm = calculateDistance(
         { lat: pickup.lat, lon: pickup.lon },
         { lat: drop.lat, lon: drop.lon }
       );
+    } else if (
+      pickupPincode &&
+      dropPincode &&
+      pickupPincode === dropPincode &&
+      pickupPincode.length === 6
+    ) {
+      // Same pincode without coords → treat as within base distance
+      distanceInKm = 2;
+    } else if (pickupPincode && dropPincode && pickupPincode !== dropPincode) {
+      distanceInKm = 8; // fallback estimate when coords missing
     } else {
-      // If no coordinates and different pincodes, try to calculate from pincode
-      // For now, use a default distance if pincodes are different
-      // TODO: Implement pincode to coordinates lookup for accurate distance
-      if (pickupPincode && dropPincode && pickupPincode !== dropPincode) {
-        // Different pincodes - use a default distance (could be improved with pincode lookup)
-        distanceInKm = 50; // Default distance for different pincodes
-      } else {
-        throw createError("Either coordinates or pincodes are required", 400);
-      }
+      throw createError("Either coordinates or pincodes are required", 400);
     }
 
-    // Calculate fare using standard pricing
-    const fareCalculation = await calculateFare(distanceInKm, weight);
-    
-    // Apply coupon if provided
+    const fareCalculation = await calculateFare(distanceInKm, weight, {
+      waitingMinutes:
+        typeof waitingMinutes === "number" ? waitingMinutes : undefined,
+      applyHandlingFee:
+        typeof applyHandlingFee === "boolean" ? applyHandlingFee : undefined,
+    });
+
     let finalFare = fareCalculation.totalFare;
     let discountAmount = 0;
     let couponApplied = undefined;
-    
+
     if (req.body.couponCode) {
       const { validateCoupon } = await import("../services/couponService.js");
       try {
-        const couponResult = await validateCoupon(req.body.couponCode, fareCalculation.totalFare);
+        const couponResult = await validateCoupon(
+          req.body.couponCode,
+          fareCalculation.totalFare,
+          req.user?.uid
+        );
         if (couponResult.isValid && couponResult.coupon) {
           discountAmount = couponResult.discountAmount;
-          finalFare = fareCalculation.totalFare - discountAmount;
+          finalFare = Math.max(0, fareCalculation.totalFare - discountAmount);
           couponApplied = {
             code: couponResult.coupon.code,
-            discountAmount: discountAmount,
+            discountAmount,
           };
         }
       } catch (error) {
-        // Coupon validation failed, ignore
         console.error("Coupon validation error:", error);
       }
     }
@@ -275,6 +370,29 @@ export const calculateBookingFare = async (
         couponApplied,
       },
     });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Check whether a coordinate is inside the service area.
+ * Lets the app warn at address-selection time instead of failing at checkout.
+ * POST /map/serviceability
+ */
+export const checkServiceability = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { lat, lon } = req.body;
+    if (typeof lat !== "number" || typeof lon !== "number") {
+      throw createError("lat and lon are required", 400);
+    }
+    const { isLocationServiceable } = await import("../services/serviceAreaService");
+    const result = await isLocationServiceable(lat, lon);
+    res.json({ success: true, data: result });
   } catch (error: any) {
     next(error);
   }
@@ -311,44 +429,45 @@ export const updatePricing = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { baseRates, gstPercent } = req.body;
+    const {
+      baseFare,
+      baseKmIncluded,
+      perKmRate,
+      waitingPerMin,
+      handlingFee,
+      applyHandlingFeeByDefault,
+    } = req.body;
 
-    // Validate baseRates
-    if (baseRates && Array.isArray(baseRates)) {
-      for (const rate of baseRates) {
-        if (
-          typeof rate.minKm !== "number" ||
-          typeof rate.maxKm !== "number" ||
-          typeof rate.maxWeight !== "number" ||
-          typeof rate.fare !== "number"
-        ) {
-          throw createError(
-            "Invalid baseRate structure. Each rate must have minKm, maxKm, maxWeight, and fare as numbers",
-            400
-          );
-        }
+    const numFields: Array<[string, unknown]> = [
+      ["baseFare", baseFare],
+      ["baseKmIncluded", baseKmIncluded],
+      ["perKmRate", perKmRate],
+      ["waitingPerMin", waitingPerMin],
+      ["handlingFee", handlingFee],
+    ];
 
-        if (rate.minKm < 0 || rate.maxKm < rate.minKm || rate.maxWeight <= 0 || rate.fare < 0) {
-          throw createError("Invalid rate values", 400);
-        }
-
-        // applyGst is optional boolean
-        if (rate.applyGst !== undefined && typeof rate.applyGst !== "boolean") {
-          throw createError("applyGst must be a boolean if provided", 400);
-        }
+    for (const [name, value] of numFields) {
+      if (value !== undefined && (typeof value !== "number" || value < 0)) {
+        throw createError(`${name} must be a non-negative number`, 400);
       }
     }
 
-    // Validate GST percent
-    if (gstPercent !== undefined) {
-      if (typeof gstPercent !== "number" || gstPercent < 0 || gstPercent > 100) {
-        throw createError("GST percent must be between 0 and 100", 400);
-      }
+    if (
+      applyHandlingFeeByDefault !== undefined &&
+      typeof applyHandlingFeeByDefault !== "boolean"
+    ) {
+      throw createError("applyHandlingFeeByDefault must be a boolean", 400);
     }
 
-    const updateData: any = {};
-    if (baseRates) updateData.baseRates = baseRates;
-    if (gstPercent !== undefined) updateData.gstPercent = gstPercent;
+    const updateData: Record<string, unknown> = {};
+    if (baseFare !== undefined) updateData.baseFare = baseFare;
+    if (baseKmIncluded !== undefined) updateData.baseKmIncluded = baseKmIncluded;
+    if (perKmRate !== undefined) updateData.perKmRate = perKmRate;
+    if (waitingPerMin !== undefined) updateData.waitingPerMin = waitingPerMin;
+    if (handlingFee !== undefined) updateData.handlingFee = handlingFee;
+    if (applyHandlingFeeByDefault !== undefined) {
+      updateData.applyHandlingFeeByDefault = applyHandlingFeeByDefault;
+    }
 
     await updatePricingSettings(updateData);
 

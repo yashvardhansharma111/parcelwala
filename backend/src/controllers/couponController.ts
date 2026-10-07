@@ -26,6 +26,7 @@ export const createCoupon = async (
       maxUsage,
       validFrom,
       validUntil,
+      firstOrderOnly,
     } = req.body;
 
     // Validation
@@ -54,6 +55,7 @@ export const createCoupon = async (
       maxUsage,
       validFrom: new Date(validFrom),
       validUntil: new Date(validUntil),
+      firstOrderOnly: !!firstOrderOnly,
     });
 
     res.status(201).json({
@@ -194,7 +196,9 @@ export const validateCoupon = async (
       throw createError("Order amount must be a positive number", 400);
     }
 
-    const result = await couponService.validateCoupon(code, orderAmount);
+    // Pass the user so first-order-only coupons are rejected here rather than
+    // silently passing and failing later at booking creation.
+    const result = await couponService.validateCoupon(code, orderAmount, req.user?.uid);
 
     res.json({
       success: result.isValid,

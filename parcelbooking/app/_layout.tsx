@@ -13,7 +13,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { useAuthStore } from '../store/authStore';
 import { useAuth } from '../hooks/useAuth';
 import { Loader } from '../components/Loader';
-import { View } from 'react-native';
+import { View, Text } from 'react-native';
+import { useOtaUpdate } from '../hooks/useOtaUpdate';
 import { isExpoGo } from '../services/notificationService';
 
 // Keep the splash screen visible while we fetch resources
@@ -24,6 +25,7 @@ export default function RootLayout() {
   const segments = useSegments();
   const pathname = usePathname();
   const { user, isAuthenticated, loading } = useAuthStore();
+  const { updating } = useOtaUpdate();
   const { checkAuthState } = useAuth();
   const [isReady, setIsReady] = useState(false);
 
@@ -209,6 +211,16 @@ export default function RootLayout() {
       }
     }
   }, [isAuthenticated, loading, segments, user, isReady, pathname]);
+
+  // A newer bundle is downloading; the app reloads into it when it lands.
+  if (updating) {
+    return (
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 14 }}>
+        <Loader fullScreen />
+        <Text style={{ color: '#6B7280', fontSize: 14 }}>Updating app…</Text>
+      </View>
+    );
+  }
 
   // Show loading while checking auth state
   if (loading && !isReady) {

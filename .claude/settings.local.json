@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(eas build:inspect --platform android --profile production --stage pre_install --output /tmp/rider-pre-install)",
+      "Bash(eas build:inspect --platform android --profile production --stage pre-build --output /tmp/rider-pre-build)",
+      "Bash(npx expo-doctor *)",
+      "Bash(git -C \"d:/parcel-booking/parcelbooking\" rev-parse --show-toplevel)"
+    ]
+  }
+}

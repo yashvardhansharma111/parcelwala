@@ -124,6 +124,21 @@ export const getAddressDetails = async (
 };
 
 /**
+ * Check whether a pinned location falls inside our service area.
+ */
+export const checkServiceability = async (
+  lat: number,
+  lon: number
+): Promise<{
+  serviceable: boolean;
+  areaName?: string;
+  blockedBy?: string;
+  unconfigured?: boolean;
+}> => {
+  return await mapApi.checkServiceability(lat, lon);
+};
+
+/**
  * Calculate fare for booking
  * Formula: base (≤2km) + ₹8/km after + handling (+ optional waiting)
  */

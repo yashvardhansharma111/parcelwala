@@ -27,7 +27,14 @@ import { Input } from "../../../components/Input";
 import { colors } from "../../../theme/colors";
 import { useAuthStore } from "../../../store/authStore";
 import { useBookingDraftStore } from "../../../store/bookingDraftStore";
+import { PhoneInput } from "../../../components/PhoneInput";
 import { getAddressDetails } from "../../../services/addressService";
+import {
+  checkSenderAtPickup,
+  formatDistance,
+  firstUnserviceable,
+  unserviceableMessage,
+} from "../../../services/bookingGuards";
 import {
   getSavedLocations,
   saveHomeLocation,
@@ -52,6 +59,7 @@ export default function HyperlocalScreen() {
   const dropCoords = useBookingDraftStore((s) => s.dropCoords);
   const setPickup = useBookingDraftStore((s) => s.setPickup);
   const setDrop = useBookingDraftStore((s) => s.setDrop);
+  const setSenderLocation = useBookingDraftStore((s) => s.setSenderLocation);
 
   const [pickupText, setPickupText] = useState(pickup.address || "");
   const [dropText, setDropText] = useState(drop.address || "");
@@ -62,6 +70,9 @@ export default function HyperlocalScreen() {
   const [dropName, setDropName] = useState(drop.name || "");
   const [dropPhone, setDropPhone] = useState(drop.phone || "");
   const [locating, setLocating] = useState(false);
+  // Continue reads GPS and hits the network, so it is never instant. Without a
+  // pending state the button looks dead and gets tapped repeatedly.
+  const [continuing, setContinuing] = useState(false);
 
   // Saved locations state
   const [savedLocs, setSavedLocs] = useState<SavedLocation[]>([]);
@@ -291,7 +302,17 @@ export default function HyperlocalScreen() {
     ]);
   };
 
-  const continueNext = () => {
+  const continueNext = async () => {
+    if (continuing) return;
+    setContinuing(true);
+    try {
+      await runContinue();
+    } finally {
+      setContinuing(false);
+    }
+  };
+
+  const runContinue = async () => {
     if (!pickupCoords || !pickupText.trim()) {
       Alert.alert("Pickup", "Set a pickup location (or use GPS).");
       return;
@@ -306,6 +327,41 @@ export default function HyperlocalScreen() {
     }
     if (!dropName.trim() || !dropPhone.trim()) {
       Alert.alert("Drop contact", "Enter receiver name and phone.");
+      return;
+    }
+
+    // Same guards as the intercity flow — both must stay in step, which is why
+    // they live in services/bookingGuards.ts rather than in either screen.
+    const sender = await checkSenderAtPickup(pickupCoords);
+    setSenderLocation(sender.fix ?? null);
+
+    // Distance from the pickup is a prompt, not a block — see bookingGuards.ts.
+    if (sender.farFromPickup && sender.distanceM != null) {
+      Alert.alert(
+        "Is this the right pickup?",
+        `The pickup address is about ${formatDistance(
+          sender.distanceM
+        )} from where you are now.`,
+        [
+          { text: "Change pickup", style: "cancel" },
+          { text: "Book anyway", onPress: () => void finishContinue() },
+        ]
+      );
+      return;
+    }
+    await finishContinue();
+  };
+
+  /** Everything after the pickup-distance prompt, so both answers reuse it. */
+  const finishContinue = async () => {
+    if (!pickupCoords || !dropCoords) return;
+
+    const outside = await firstUnserviceable(
+      { label: "pickup", coords: pickupCoords },
+      { label: "drop", coords: dropCoords }
+    );
+    if (outside) {
+      Alert.alert("We're not available here", unserviceableMessage(outside));
       return;
     }
 
@@ -453,12 +509,11 @@ export default function HyperlocalScreen() {
             onChangeText={setPickupName}
             placeholder="Sender name"
           />
-          <Input
+          <PhoneInput
             label="Phone"
             value={pickupPhone}
             onChangeText={setPickupPhone}
-            keyboardType="phone-pad"
-            placeholder="Sender phone"
+            placeholder="10-digit mobile"
           />
 
           <Text style={styles.section}>Drop contact</Text>
@@ -468,15 +523,20 @@ export default function HyperlocalScreen() {
             onChangeText={setDropName}
             placeholder="Receiver name"
           />
-          <Input
+          <PhoneInput
             label="Phone"
             value={dropPhone}
             onChangeText={setDropPhone}
-            keyboardType="phone-pad"
-            placeholder="Receiver phone"
+            placeholder="10-digit mobile"
           />
 
-          <Button title="Continue →" onPress={continueNext} style={{ marginTop: 8 }} />
+          <Button
+            title={continuing ? "Checking…" : "Continue →"}
+            onPress={continueNext}
+            loading={continuing}
+            disabled={continuing}
+            style={{ marginTop: 8 }}
+          />
         </ScrollView>
       </KeyboardAvoidingView>
 

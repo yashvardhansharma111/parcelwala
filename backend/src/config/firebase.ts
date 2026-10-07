@@ -26,12 +26,14 @@ if (!AppCreds.firebase.projectId || !AppCreds.firebase.clientEmail || !privateKe
 // Initialize Firebase Admin SDK only once
 if (getApps().length === 0) {
   try {
+    const storageBucket = process.env.FIREBASE_STORAGE_BUCKET || `${AppCreds.firebase.projectId}.appspot.com`;
     admin.initializeApp({
       credential: admin.credential.cert({
         projectId: AppCreds.firebase.projectId,
         clientEmail: AppCreds.firebase.clientEmail,
         privateKey,
       }),
+      storageBucket,
     });
 
     console.log(`[Firebase] ✅ Firebase Admin SDK initialized successfully`);
@@ -77,4 +79,5 @@ if (getApps().length === 0) {
 
 export const db = admin.firestore();
 export const auth = admin.auth();
+export const storage = admin.storage();
 export default admin;

@@ -30,6 +30,7 @@ import { ENV } from "../config/env";
 import { generateOTP } from "../utils/generateOTP";
 import { cacheService } from "./cacheService";
 import { createError } from "../utils/errorHandler";
+import { findDemoAccount } from "../config/demoAccounts";
 
 /**
  * Extract 10-digit phone number from various formats
@@ -110,26 +111,21 @@ export const sendOTP = async (phoneNumber: string): Promise<void> => {
   try {
     // Normalize phone number for consistent cache key
     const normalizedPhone = normalizePhoneNumber(phoneNumber);
-    
+
     // ============================================================================
-    // DEMO USER BYPASS
-    // For phone number +919999999999, always use OTP 000000 (no SMS sent)
+    // HARDCODED ACCOUNTS (admin / rider / demo) — fixed OTP, no SMS
     // ============================================================================
-    const demoPhoneNumber = "+919999999999"; // Normalized format
-    if (normalizedPhone === demoPhoneNumber) {
-      const demoOTP = "000000";
+    const hardcoded = findDemoAccount(normalizedPhone);
+    if (hardcoded) {
       console.log("=".repeat(60));
-      console.log("🧪 DEMO USER MODE - Demo number detected");
+      console.log(`🧪 HARDCODED ${hardcoded.role.toUpperCase()} — fixed OTP (no SMS)`);
       console.log("=".repeat(60));
-      console.log(`📱 Phone Number: ${normalizedPhone}`);
-      console.log(`🔐 OTP Code: ${demoOTP}`);
-      console.log(`⏰ Valid for: Always (no expiry)`);
+      console.log(`📱 Phone: ${normalizedPhone}`);
+      console.log(`🔐 OTP:   ${hardcoded.otp}`);
+      console.log(`👤 Name:  ${hardcoded.name}`);
       console.log("=".repeat(60));
-      console.log(`✅ Demo OTP mode activated. Use OTP: ${demoOTP}`);
-      console.log("=".repeat(60));
-      // Store OTP in cache so verification works properly
-      cacheService.setOTP(normalizedPhone, demoOTP, 3600); // Store for 1 hour
-      return; // Exit early - no SMS sent
+      cacheService.setOTP(normalizedPhone, hardcoded.otp, 3600);
+      return;
     }
 
     // Generate 6-digit OTP
@@ -267,31 +263,21 @@ export const verifyOTP = (phoneNumber: string, otp: string): boolean => {
   try {
     // Normalize phone number to match the key used when storing OTP
     const normalizedPhone = normalizePhoneNumber(phoneNumber);
-    
+
     // ============================================================================
-    // DEMO USER BYPASS
-    // For phone number +919999999999, always accept OTP 000000
+    // HARDCODED ACCOUNTS — accept fixed OTP even if cache was cleared
     // ============================================================================
-    const demoPhoneNumber = "+919999999999"; // Normalized format
-    if (normalizedPhone === demoPhoneNumber && otp === "000000") {
-      console.log(`✅ DEMO USER MODE: Accepting OTP 000000 for demo number ${normalizedPhone}`);
-      // Delete any existing OTP from cache if present
+    const hardcoded = findDemoAccount(normalizedPhone);
+    if (hardcoded && otp === hardcoded.otp) {
+      console.log(
+        `✅ HARDCODED ${hardcoded.role.toUpperCase()}: OTP ${hardcoded.otp} accepted for ${normalizedPhone}`
+      );
       if (cacheService.hasOTP(normalizedPhone)) {
         cacheService.deleteOTP(normalizedPhone);
       }
       return true;
     }
-    
-    // Also check if OTP is stored in cache (for demo user, we store it)
-    if (normalizedPhone === demoPhoneNumber) {
-      const storedOTP = cacheService.getOTP(normalizedPhone);
-      if (storedOTP === otp) {
-        console.log(`✅ DEMO USER MODE: OTP verified from cache for ${normalizedPhone}`);
-        cacheService.deleteOTP(normalizedPhone);
-        return true;
-      }
-    }
-    
+
     console.log(`🔍 Verifying OTP for: ${normalizedPhone}`);
     console.log(`🔍 Current cache keys before lookup:`, cacheService.getAllKeys());
     console.log(`🔍 Cache has key ${normalizedPhone}:`, cacheService.hasOTP(normalizedPhone));

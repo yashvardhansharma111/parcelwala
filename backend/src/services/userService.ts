@@ -7,12 +7,15 @@ import * as admin from "firebase-admin";
 import { db } from "../config/firebase";
 import { AppCreds } from "../config/creds";
 import { createError } from "../utils/errorHandler";
+import { findDemoAccount } from "../config/demoAccounts";
+
+export type UserRole = "admin" | "customer" | "rider";
 
 export interface User {
   id: string;
   phoneNumber: string;
   name?: string; // User's name
-  role: "admin" | "customer";
+  role: UserRole;
   refreshToken?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -20,28 +23,24 @@ export interface User {
 
 /**
  * Determine user role based on phone number
- * Hardcoded super admin phone number: 8462044151
+ * Hardcoded: admin 8462044151, rider 9876543210
  */
-export const determineRole = (phoneNumber: string): "admin" | "customer" => {
-  // Hardcoded super admin phone number
+export const determineRole = (phoneNumber: string): UserRole => {
+  const demo = findDemoAccount(phoneNumber);
+  if (demo) return demo.role;
+
   const SUPER_ADMIN_PHONE = "8462044151";
-  
-  // Normalize phone numbers for comparison
   const normalizePhone = (phone: string): string => {
     if (!phone) return "";
-    // Remove all spaces, +, -, and country code
     let normalized = phone.trim().replace(/\s+/g, "").replace(/[+\-]/g, "");
-    // Remove +91 or 91 prefix if present
     if (normalized.startsWith("91") && normalized.length === 12) {
       normalized = normalized.substring(2);
     }
     return normalized;
   };
-  
+
   const normalizedUserPhone = normalizePhone(phoneNumber);
-  const normalizedSuperAdminPhone = normalizePhone(SUPER_ADMIN_PHONE);
-  
-  return normalizedUserPhone === normalizedSuperAdminPhone ? "admin" : "customer";
+  return normalizedUserPhone === SUPER_ADMIN_PHONE ? "admin" : "customer";
 };
 
 /**
@@ -88,12 +87,13 @@ export const createOrGetUser = async (
       console.log(`[Firebase] 👤 User exists, updating...`);
       const doc = snapshot.docs[0];
       const data = doc.data();
+      const resolvedRole = findDemoAccount(phoneNumber)?.role || data.role || role;
 
       userData = {
         id: doc.id,
         phoneNumber,
         name: name || data.name, // Update name if provided, otherwise keep existing
-        role: data.role || role,
+        role: resolvedRole,
         refreshToken: data.refreshToken,
         createdAt: data.createdAt?.toDate() || now,
         updatedAt: now,

@@ -23,7 +23,7 @@ import { Header } from "../../../components/Header";
 import { Loader } from "../../../components/Loader";
 import { EmptyState } from "../../../components/EmptyState";
 import { colors } from "../../../theme/colors";
-import { formatDateTime } from "../../../utils/formatters";  
+import { formatDateTime } from "../../../utils/formatters";
 import { STATUS_TYPES, STATUS_COLORS } from "../../../utils/constants";
 import { Feather } from "@expo/vector-icons";
 import { BookingStatus } from "../../../utils/types";
@@ -31,6 +31,244 @@ import * as bookingService from "../../../services/bookingService";
 import { useFocusRefresh } from "../../../hooks/useFocusRefresh";
 import { LiveTrackingMap } from "../../../components/LiveTrackingMap";
 
+// ─── Horizontal progress stepper ──────────────────────────────────────────────
+
+/** Canonical rider phase order. A step is done once the job reaches its phase. */
+const PHASE_SEQUENCE = [
+  "assigned",
+  "arrived_pickup",
+  "pickup_verified",
+  "started",
+  "reached_drop",
+  "drop_verified",
+  "delivered",
+] as const;
+
+type Step = { label: string; phase: (typeof PHASE_SEQUENCE)[number] };
+
+/** Short view: a hyperlocal run is minutes long, so the detail is just noise. */
+const HYPERLOCAL_STEPS: Step[] = [
+  { label: "On the way", phase: "assigned" },
+  { label: "Arrived", phase: "arrived_pickup" },
+  { label: "Picked Up", phase: "pickup_verified" },
+  { label: "Drop", phase: "delivered" },
+];
+
+/** Detailed view: an intercity trip runs for hours, so each leg is worth showing. */
+const INTERCITY_STEPS: Step[] = [
+  { label: "On the way", phase: "assigned" },
+  { label: "Arrived", phase: "arrived_pickup" },
+  { label: "Started", phase: "started" },
+  { label: "Reached", phase: "reached_drop" },
+  { label: "Delivered", phase: "delivered" },
+];
+
+const stepsFor = (serviceType?: string): Step[] =>
+  serviceType === "intercity" ? INTERCITY_STEPS : HYPERLOCAL_STEPS;
+
+/**
+ * How far the job has got, as an index into PHASE_SEQUENCE.
+ *
+ * `status` is the fallback because intercity bookings are moved by an admin and
+ * may never carry a riderPhase at all — without this they would sit on step 0
+ * for the whole trip.
+ */
+function phaseProgress(riderPhase: string | undefined, status: string): number {
+  const byPhase = PHASE_SEQUENCE.indexOf(riderPhase as (typeof PHASE_SEQUENCE)[number]);
+  if (byPhase >= 0) return byPhase;
+  if (status === "Delivered") return PHASE_SEQUENCE.indexOf("delivered");
+  if (status === "Shipped") return PHASE_SEQUENCE.indexOf("started");
+  if (status === "Picked") return PHASE_SEQUENCE.indexOf("pickup_verified");
+  return 0;
+}
+
+function HorizontalStepper({
+  riderId,
+  riderPhase,
+  status,
+  serviceType,
+}: {
+  riderId: string | null | undefined;
+  riderPhase: string | undefined;
+  status: string;
+  serviceType?: string;
+}) {
+  const steps = stepsFor(serviceType);
+  const progress = phaseProgress(riderPhase, status);
+  // Intercity has no rider to wait for, so it starts progressing immediately.
+  const started = !!riderId || serviceType === "intercity";
+
+  return (
+    <View style={stepperStyles.container}>
+      {steps.map(({ label, phase }, i) => {
+        const complete = started && progress >= PHASE_SEQUENCE.indexOf(phase);
+        const isLast = i === steps.length - 1;
+        return (
+          <View key={label} style={stepperStyles.stepWrapper}>
+            <View style={stepperStyles.dotRow}>
+              <View
+                style={[
+                  stepperStyles.dot,
+                  complete && stepperStyles.dotFilled,
+                ]}
+              >
+                {complete && (
+                  <Feather name="check" size={12} color="#fff" />
+                )}
+              </View>
+              {!isLast && (
+                <View
+                  style={[
+                    stepperStyles.line,
+                    // The connector fills only once the NEXT step is reached.
+                    !isLast &&
+                      started &&
+                      progress >= PHASE_SEQUENCE.indexOf(steps[i + 1].phase) &&
+                      stepperStyles.lineFilled,
+                  ]}
+                />
+              )}
+            </View>
+            <Text
+              style={[
+                stepperStyles.label,
+                complete && stepperStyles.labelActive,
+              ]}
+              numberOfLines={2}
+            >
+              {label}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+const stepperStyles = StyleSheet.create({
+  container: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    paddingHorizontal: 4,
+    paddingVertical: 8,
+  },
+  stepWrapper: {
+    flex: 1,
+    alignItems: "center",
+  },
+  dotRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    width: "100%",
+    justifyContent: "center",
+  },
+  dot: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: "#E5E7EB",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 2,
+    borderColor: "#E5E7EB",
+    zIndex: 1,
+  },
+  dotFilled: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  line: {
+    flex: 1,
+    height: 2,
+    backgroundColor: "#E5E7EB",
+    marginHorizontal: -2,
+  },
+  lineFilled: {
+    backgroundColor: colors.primary,
+  },
+  label: {
+    fontSize: 9,
+    color: "#9CA3AF",
+    textAlign: "center",
+    marginTop: 6,
+    lineHeight: 13,
+    paddingHorizontal: 2,
+  },
+  labelActive: {
+    color: colors.primary,
+    fontWeight: "700",
+  },
+});
+
+// ─── Live Updates list ─────────────────────────────────────────────────────────
+// Mirrors the four stepper stages. Intermediate rider phases (started,
+// reached_drop, drop_verified) are internal mechanics — surfacing each one made
+// this read like a debug log rather than a status.
+const PHASE_EVENTS: { phase: string; label: string }[] = [
+  { phase: "assigned",        label: "Rider is on the way to pickup" },
+  { phase: "arrived_pickup",  label: "Rider arrived at pickup" },
+  { phase: "pickup_verified", label: "Parcel picked up" },
+  { phase: "delivered",       label: "Parcel delivered" },
+];
+
+const PHASE_ORDER_ALL = [
+  "assigned",
+  "arrived_pickup",
+  "pickup_verified",
+  "started",
+  "reached_drop",
+  "drop_verified",
+  "delivered",
+];
+
+function LiveUpdates({ riderPhase }: { riderPhase: string | undefined }) {
+  if (!riderPhase) return null;
+  const currentIndex = PHASE_ORDER_ALL.indexOf(riderPhase);
+  const visibleEvents = PHASE_EVENTS.filter((e) => {
+    const idx = PHASE_ORDER_ALL.indexOf(e.phase);
+    return idx <= currentIndex;
+  });
+  if (visibleEvents.length === 0) return null;
+  return (
+    <Card>
+      <Text style={liveStyles.title}>Live Updates</Text>
+      {visibleEvents.map((e, i) => (
+        <View key={e.phase} style={liveStyles.row}>
+          <View style={liveStyles.dot} />
+          <Text style={liveStyles.text}>{e.label}</Text>
+        </View>
+      ))}
+    </Card>
+  );
+}
+
+const liveStyles = StyleSheet.create({
+  title: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: colors.text,
+    marginBottom: 12,
+  },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 8,
+    gap: 10,
+  },
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: colors.primary,
+  },
+  text: {
+    fontSize: 13,
+    color: colors.textSecondary,
+    flex: 1,
+  },
+});
+
+// ─── Main screen ──────────────────────────────────────────────────────────────
 export default function TrackBookingScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id?: string }>();
@@ -43,9 +281,7 @@ export default function TrackBookingScreen() {
 
   useEffect(() => {
     if (id) {
-      // If it looks like a tracking number (contains PBS or is longer), use trackBooking
-      // Otherwise, assume it's a booking ID
-      if (id.includes("PBS") || id.length > 20) {
+      if (id.startsWith("PW-") || id.includes("PBS")) {
         trackBooking(id);
       } else {
         fetchBooking(id);
@@ -53,27 +289,24 @@ export default function TrackBookingScreen() {
     }
   }, [id]);
 
-  // Refresh booking when screen is focused (only once per focus, not on every render)
   useFocusEffect(
     React.useCallback(() => {
-      if (id && !id.includes("PBS") && id.length <= 20) {
+      if (id && !id.startsWith("PW-") && !id.includes("PBS")) {
         fetchBooking(id).catch((error) => {
           if (__DEV__) console.error('[TrackBooking] Error refreshing booking:', error);
         });
       }
-    }, [id]) // Removed fetchBooking from dependencies - it should be stable
+    }, [id])
   );
 
-  // Auto-refresh booking if status is PendingPayment but payment is paid
   useEffect(() => {
     if (id && selectedBooking && !id.includes("PBS") && id.length <= 20) {
-      // If booking is PendingPayment but paymentStatus is paid, refresh more frequently
       const needsRefresh = selectedBooking.status === "PendingPayment" && selectedBooking.paymentStatus === "paid";
-      
+
       if (needsRefresh) {
         let refreshCount = 0;
-        const maxRefreshes = 5; // Only refresh 5 times (10 seconds total)
-        
+        const maxRefreshes = 5;
+
         const refreshInterval = setInterval(() => {
           refreshCount++;
           if (refreshCount > maxRefreshes) {
@@ -83,9 +316,8 @@ export default function TrackBookingScreen() {
           fetchBooking(id).catch((error) => {
             if (__DEV__) console.error('[TrackBooking] Error refreshing booking:', error);
           });
-        }, 2000); // Refresh every 2 seconds
+        }, 2000);
 
-        // Clear interval after 10 seconds
         const timeoutId = setTimeout(() => {
           clearInterval(refreshInterval);
         }, 10000);
@@ -96,12 +328,11 @@ export default function TrackBookingScreen() {
         };
       }
     }
-  }, [id, selectedBooking?.status, selectedBooking?.paymentStatus]); // Removed fetchBooking from dependencies
+  }, [id, selectedBooking?.status, selectedBooking?.paymentStatus]);
 
-  // Auto-refresh booking + rider location every 8s while this screen is open
   useFocusRefresh(
     async () => {
-      if (!id || id.includes("PBS") || id.length > 20) return;
+      if (!id || id.startsWith("PW-") || id.includes("PBS")) return;
       try {
         await fetchBooking(id);
       } catch {
@@ -136,21 +367,12 @@ export default function TrackBookingScreen() {
 
   const getStatusIcon = (status: BookingStatus): keyof typeof Feather.glyphMap => {
     switch (status) {
-      case "Created":
-        return "package";
-      case "Picked":
-        return "truck";
-      case "Shipped":
-        return "truck";
-      case "Delivered":
-        return "check-circle";
-      default:
-        return "package";
+      case "Created":   return "package";
+      case "Picked":    return "truck";
+      case "Shipped":   return "truck";
+      case "Delivered": return "check-circle";
+      default:          return "package";
     }
-  };
-
-  const getStatusIndex = (status: BookingStatus): number => {
-    return STATUS_TYPES.indexOf(status);
   };
 
   if (loading) {
@@ -172,7 +394,7 @@ export default function TrackBookingScreen() {
             style={styles.trackingInput}
             value={trackingNumber}
             onChangeText={setTrackingNumber}
-            placeholder="e.g. PW-27-07-2026-001"
+            placeholder="e.g. PW-270726-0001"
             placeholderTextColor={colors.textLight}
             autoCapitalize="characters"
             autoCorrect={false}
@@ -212,14 +434,33 @@ export default function TrackBookingScreen() {
     );
   }
 
-  const statusIndex = getStatusIndex(selectedBooking.status);
-  const statusIcon = getStatusIcon(selectedBooking.status);
+  const riderPhase: string | undefined = (selectedBooking as any).riderPhase;
+  const riderId: string | null | undefined = (selectedBooking as any).riderId;
+
+  const RIDER_PHASE_STEPS = [
+    { label: "On the way",  icon: "truck"        as const, phase: "assigned" },
+    { label: "Arrived",     icon: "map-pin"      as const, phase: "arrived_pickup" },
+    { label: "Started",     icon: "package"      as const, phase: "pickup_verified" },
+    { label: "Reached",     icon: "navigation"   as const, phase: "reached_drop" },
+    { label: "Delivered",   icon: "check-circle" as const, phase: "drop_verified" },
+  ] as const;
+
+  const PHASE_ORDER = ["assigned", "arrived_pickup", "pickup_verified", "started", "reached_drop", "drop_verified", "delivered"];
+  const currentPhaseIndex = PHASE_ORDER.indexOf(riderPhase || "");
+
+  const riderDisplayName =
+    tracking?.rider?.name || selectedBooking.riderName || "Rider";
+  const riderPhone =
+    tracking?.rider?.phone || selectedBooking.riderPhone;
+  const riderInitial = riderDisplayName.charAt(0).toUpperCase();
 
   return (
     <View style={styles.container}>
       <Header title="Track Parcel" showBack />
       <ScrollView style={styles.scrollView}>
         <View style={styles.content}>
+
+          {/* ── Tracking number card ── */}
           <Card>
             <View style={styles.trackingHeader}>
               <Text style={styles.trackingNumber}>
@@ -232,6 +473,105 @@ export default function TrackBookingScreen() {
             </Text>
           </Card>
 
+          {/* ── Rider-assigned section ─────────────────────────────────────── */}
+          {!!riderId && (
+            <>
+              {/* Orange banner */}
+              <View style={styles.riderBanner}>
+                <Feather name="check-circle" size={18} color="#fff" />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.riderBannerTitle}>Rider Accepted Your Order</Text>
+                  <Text style={styles.riderBannerSub}>
+                    Your rider is on the way to pickup
+                  </Text>
+                </View>
+              </View>
+
+              {/* Horizontal 5-step stepper */}
+              <Card>
+                <HorizontalStepper
+                  riderId={riderId}
+                  riderPhase={riderPhase}
+                  status={selectedBooking.status}
+                  serviceType={(selectedBooking as any).serviceType}
+                />
+              </Card>
+
+              {/* Enhanced rider card */}
+              <Card>
+                <View style={styles.riderCardRow}>
+                  {/* Avatar */}
+                  <View style={styles.riderAvatar}>
+                    <Text style={styles.riderAvatarText}>{riderInitial}</Text>
+                  </View>
+                  {/* Name + rating placeholder */}
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.riderName}>{riderDisplayName}</Text>
+                    <Text style={styles.riderMeta}>Your delivery rider</Text>
+                  </View>
+                  {/* Call + Chat buttons */}
+                  <View style={styles.riderActions}>
+                    {!!riderPhone && (
+                      <TouchableOpacity
+                        style={styles.riderActionBtn}
+                        onPress={() =>
+                          Linking.openURL(
+                            `tel:${riderPhone.replace(/\s/g, "")}`
+                          )
+                        }
+                      >
+                        <Feather name="phone" size={16} color={colors.primary} />
+                        <Text style={styles.riderActionLabel}>Call</Text>
+                      </TouchableOpacity>
+                    )}
+                    {!!riderPhone && (
+                      <TouchableOpacity
+                        style={styles.riderActionBtn}
+                        onPress={() =>
+                          Linking.openURL(
+                            `tel:${riderPhone.replace(/\s/g, "")}`
+                          )
+                        }
+                      >
+                        <Feather name="message-circle" size={16} color={colors.primary} />
+                        <Text style={styles.riderActionLabel}>Chat</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </View>
+
+                {/* OTP block inside rider card */}
+                {((selectedBooking as any).pickupOtp || (selectedBooking as any).dropOtp) && (
+                  <View style={styles.otpBlock}>
+                    <Text style={styles.otpTitle}>Share OTP with rider</Text>
+                    {(selectedBooking as any).pickupOtp &&
+                      !["Picked", "Shipped", "Delivered"].includes(selectedBooking.status) && (
+                        <Text style={styles.otpLine}>
+                          Pickup OTP:{" "}
+                          <Text style={styles.otpCode}>
+                            {(selectedBooking as any).pickupOtp}
+                          </Text>
+                        </Text>
+                      )}
+                    {(selectedBooking as any).dropOtp &&
+                      ["Picked", "Shipped"].includes(selectedBooking.status) && (
+                        <Text style={styles.otpLine}>
+                          Drop OTP:{" "}
+                          <Text style={styles.otpCode}>
+                            {(selectedBooking as any).dropOtp}
+                          </Text>
+                        </Text>
+                      )}
+                  </View>
+                )}
+              </Card>
+
+              {/* Live Updates */}
+              <LiveUpdates riderPhase={riderPhase} />
+            </>
+          )}
+
+          {/* ── Live Map ─────────────────────────────────────────────────── */}
           {(selectedBooking.pickup?.lat != null ||
             selectedBooking.drop?.lat != null ||
             tracking?.rider?.location) && (
@@ -280,13 +620,14 @@ export default function TrackBookingScreen() {
             </Card>
           )}
 
-          {(selectedBooking.riderId || tracking?.rider) && (
+          {/* ── Legacy rider card (no riderId but tracking data) ─────────── */}
+          {!riderId && (selectedBooking.riderId || tracking?.rider) && (
             <Card>
               <Text style={styles.sectionTitle}>Your Rider</Text>
               <Text style={{ fontWeight: "600", color: colors.text, marginBottom: 4 }}>
                 {tracking?.rider?.name || selectedBooking.riderName || "Assigned"}
               </Text>
-              {(selectedBooking as any).pickupOtp || (selectedBooking as any).dropOtp ? (
+              {((selectedBooking as any).pickupOtp || (selectedBooking as any).dropOtp) ? (
                 <View style={{ marginTop: 12, padding: 12, backgroundColor: "#FFF3E6", borderRadius: 12 }}>
                   <Text style={{ fontWeight: "700", color: colors.primary, marginBottom: 6 }}>
                     Share OTP with rider
@@ -356,7 +697,8 @@ export default function TrackBookingScreen() {
             </Card>
           )}
 
-          {!["Delivered", "Cancelled", "Returned", "DeliveryFailed", "ReturnInProgress"].includes(selectedBooking.status) && (
+          {/* Cancel button */}
+          {!["Delivered", "Cancelled", "Returned", "DeliveryFailed", "ReturnInProgress", "Picked", "Shipped"].includes(selectedBooking.status) && (
             <TouchableOpacity
               style={styles.cancelBtn}
               onPress={() => setCancelModal(true)}
@@ -366,66 +708,73 @@ export default function TrackBookingScreen() {
             </TouchableOpacity>
           )}
 
+          {/* Status Timeline */}
           <Card>
             <Text style={styles.sectionTitle}>Status Timeline</Text>
             <View style={styles.timeline}>
-              {STATUS_TYPES.map((status, index) => {
-                // Skip PendingPayment if payment is already paid
-                if (status === "PendingPayment" && selectedBooking.paymentStatus === "paid") {
-                  return null;
-                }
-                
-                // Calculate which statuses to show (filter out PendingPayment if paid)
-                const visibleStatuses = STATUS_TYPES.filter(s => 
-                  !(s === "PendingPayment" && selectedBooking.paymentStatus === "paid")
-                );
-                const visibleIndex = visibleStatuses.indexOf(status);
-                const visibleStatusIndex = visibleStatuses.indexOf(selectedBooking.status);
-                
-                const statusIconName = getStatusIcon(status);
-                const isCompleted = visibleIndex <= visibleStatusIndex;
-                const isCurrent = visibleIndex === visibleStatusIndex;
+              {riderPhase ? (
+                RIDER_PHASE_STEPS.map((step, i) => {
+                  const stepPhaseIndex = PHASE_ORDER.indexOf(step.phase);
+                  const isCompleted = currentPhaseIndex >= stepPhaseIndex;
+                  const nextStepPhaseIndex = i < RIDER_PHASE_STEPS.length - 1
+                    ? PHASE_ORDER.indexOf(RIDER_PHASE_STEPS[i + 1].phase)
+                    : Infinity;
+                  const isCurrent = isCompleted && currentPhaseIndex < nextStepPhaseIndex;
 
-                return (
-                  <View key={status} style={styles.timelineItem}>
-                    <View style={styles.timelineContent}>
-                      <View
-                        style={[
-                          styles.timelineIcon,
-                          isCompleted && { backgroundColor: STATUS_COLORS[status] },
-                        ]}
-                      >
-                        <Feather
-                          name={statusIconName}
-                          size={20}
-                          color={isCompleted ? colors.background : colors.textLight}
-                        />
+                  return (
+                    <View key={step.phase} style={styles.timelineItem}>
+                      <View style={styles.timelineContent}>
+                        <View style={[styles.timelineIcon, isCompleted && { backgroundColor: colors.primary }]}>
+                          <Feather
+                            name={step.icon}
+                            size={20}
+                            color={isCompleted ? colors.background : colors.textLight}
+                          />
+                        </View>
+                        <View style={styles.timelineText}>
+                          <Text style={[styles.timelineStatus, isCompleted && { color: colors.text }]}>
+                            {step.label}
+                          </Text>
+                          {isCurrent && <Text style={styles.currentStatus}>Current Status</Text>}
+                        </View>
                       </View>
-                      <View style={styles.timelineText}>
-                        <Text
-                          style={[
-                            styles.timelineStatus,
-                            isCompleted && { color: colors.text },
-                          ]}
-                        >
-                          {status}
-                        </Text>
-                        {isCurrent && (
-                          <Text style={styles.currentStatus}>Current Status</Text>
-                        )}
-                      </View>
+                      {i < RIDER_PHASE_STEPS.length - 1 && (
+                        <View style={[styles.timelineLine, isCompleted && { backgroundColor: colors.primary }]} />
+                      )}
                     </View>
-                    {visibleIndex < visibleStatuses.length - 1 && (
-                      <View
-                        style={[
-                          styles.timelineLine,
-                          isCompleted && { backgroundColor: STATUS_COLORS[status] },
-                        ]}
-                      />
-                    )}
-                  </View>
-                );
-              })}
+                  );
+                })
+              ) : (
+                STATUS_TYPES.filter(s =>
+                  !(s === "PendingPayment" && selectedBooking.paymentStatus === "paid")
+                ).map((status, visibleIndex, arr) => {
+                  const visibleStatusIndex = arr.indexOf(selectedBooking.status);
+                  const isCompleted = visibleIndex <= visibleStatusIndex;
+                  const isCurrent = visibleIndex === visibleStatusIndex;
+                  return (
+                    <View key={status} style={styles.timelineItem}>
+                      <View style={styles.timelineContent}>
+                        <View style={[styles.timelineIcon, isCompleted && { backgroundColor: STATUS_COLORS[status] }]}>
+                          <Feather
+                            name={getStatusIcon(status)}
+                            size={20}
+                            color={isCompleted ? colors.background : colors.textLight}
+                          />
+                        </View>
+                        <View style={styles.timelineText}>
+                          <Text style={[styles.timelineStatus, isCompleted && { color: colors.text }]}>
+                            {status}
+                          </Text>
+                          {isCurrent && <Text style={styles.currentStatus}>Current Status</Text>}
+                        </View>
+                      </View>
+                      {visibleIndex < arr.length - 1 && (
+                        <View style={[styles.timelineLine, isCompleted && { backgroundColor: STATUS_COLORS[status] }]} />
+                      )}
+                    </View>
+                  );
+                })
+              )}
             </View>
           </Card>
 
@@ -491,7 +840,7 @@ export default function TrackBookingScreen() {
             </View>
           </Card>
 
-          {/* Invoice Button - Show only if payment is completed */}
+          {/* Invoice Button */}
           {selectedBooking.paymentStatus === "paid" && (
             <Card>
               <TouchableOpacity
@@ -607,6 +956,98 @@ const styles = StyleSheet.create({
   trackingDate: {
     fontSize: 14,
     color: colors.textSecondary,
+  },
+  // ── Rider banner ──
+  riderBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: colors.primary,
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    marginBottom: 12,
+  },
+  riderBannerTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#fff",
+  },
+  riderBannerSub: {
+    fontSize: 12,
+    color: "rgba(255,255,255,0.85)",
+    marginTop: 2,
+  },
+  // ── Enhanced rider card ──
+  riderCardRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    marginBottom: 8,
+  },
+  riderAvatar: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.primary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  riderAvatarText: {
+    fontSize: 20,
+    fontWeight: "700",
+    color: "#fff",
+  },
+  riderName: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: colors.text,
+  },
+  riderMeta: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    marginTop: 2,
+  },
+  riderActions: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  riderActionBtn: {
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.primary + "15",
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    gap: 4,
+  },
+  riderActionLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.primary,
+  },
+  // ── OTP block ──
+  otpBlock: {
+    marginTop: 8,
+    padding: 12,
+    backgroundColor: "#FFF3E6",
+    borderRadius: 12,
+  },
+  otpTitle: {
+    fontWeight: "700",
+    color: colors.primary,
+    marginBottom: 6,
+    fontSize: 13,
+  },
+  otpLine: {
+    color: colors.text,
+    marginBottom: 4,
+    fontSize: 13,
+  },
+  otpCode: {
+    fontWeight: "800",
+    letterSpacing: 2,
+    fontSize: 15,
   },
   sectionTitle: {
     fontSize: 18,
@@ -775,4 +1216,3 @@ const styles = StyleSheet.create({
     marginLeft: 12,
   },
 });
-

@@ -10,7 +10,7 @@ import { createError } from "../utils/errorHandler";
 export interface TokenPayload {
   uid: string;
   phoneNumber: string;
-  role: "admin" | "customer";
+  role: "admin" | "customer" | "rider";
 }
 
 /**

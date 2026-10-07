@@ -421,66 +421,25 @@ export const sendNotificationToUser = async (
   notification: NotificationData
 ): Promise<void> => {
   try {
-    console.log(`[sendNotificationToUser] 📤 Attempting to send notification to user ${userId}:`, {
-      title: notification.title,
-      body: notification.body,
-    });
-    
-    // Try to get Player ID first
     const playerId = await getUserOneSignalPlayerId(userId);
-    
+
     if (playerId) {
-      // Try Player ID first
-      console.log(`[sendNotificationToUser] 📤 Attempting to send to user ${userId} using Player ID: ${playerId.substring(0, 8)}...`);
       try {
-        const result = await sendOneSignalNotification([playerId], notification, false);
-        
-        // Check if notification was sent successfully
-        if (result.sent > 0) {
-          console.log(`[sendNotificationToUser] ✅ Notification sent successfully to user ${userId} using Player ID (sent: ${result.sent}, failed: ${result.failed})`);
-          return;
-        }
-        
-        // If failed, check if it's because player is not subscribed
-        console.log(`[sendNotificationToUser] ⚠️  Notification failed with Player ID (sent: ${result.sent}, failed: ${result.failed})`);
-        console.log(`[sendNotificationToUser] 📤 Falling back to external user ID for user ${userId}`);
+        // Send via Player ID. If this doesn't throw, OneSignal accepted the request —
+        // do NOT also send via external user ID or the customer gets a duplicate.
+        await sendOneSignalNotification([playerId], notification, false);
+        console.log(`[sendNotificationToUser] ✅ sent to ${userId} via Player ID`);
+        return;
       } catch (playerIdError: any) {
-        // If Player ID method fails, fall back to external user ID
-        console.log(`[sendNotificationToUser] ⚠️  Player ID method failed: ${playerIdError.message}`);
-        console.log(`[sendNotificationToUser] 📤 Falling back to external user ID for user ${userId}`);
+        console.log(`[sendNotificationToUser] Player ID send failed, falling back: ${playerIdError.message}`);
       }
-    } else {
-      console.log(`[sendNotificationToUser] ℹ️  No Player ID found for user ${userId}, using external user ID`);
     }
-    
-    // Fall back to external user ID (Firebase UID)
-    // This works even if the player is not subscribed, as long as external_user_id is set
-    console.log(`[sendNotificationToUser] 📤 Sending to user ${userId} using external user ID`);
-    try {
-      const result = await sendOneSignalNotification([userId], notification, true);
-      if (result.sent > 0) {
-        console.log(`[sendNotificationToUser] ✅ Notification sent successfully to user ${userId} using external user ID (sent: ${result.sent}, failed: ${result.failed})`);
-      } else {
-        console.warn(`[sendNotificationToUser] ⚠️  Notification failed with external user ID for user ${userId} (sent: ${result.sent}, failed: ${result.failed})`);
-        console.warn(`[sendNotificationToUser] ℹ️  This may be because the user is not subscribed to notifications or doesn't have OneSignal Player ID registered`);
-      }
-    } catch (externalIdError: any) {
-      // Check if it's an unsubscribed error - this is expected and not critical
-      const isUnsubscribedError = externalIdError.message?.toLowerCase().includes("unsubscribed") ||
-                                   externalIdError.response?.data?.warnings?.invalid_external_user_ids;
-      
-      if (isUnsubscribedError) {
-        console.log(`[sendNotificationToUser] ℹ️  User ${userId} is not subscribed to notifications - this is expected if permissions not granted`);
-      } else {
-        console.error(`[sendNotificationToUser] ❌ Both Player ID and external user ID methods failed for user ${userId}`);
-        console.error(`[sendNotificationToUser] Error details:`, externalIdError.message);
-      }
-      // Don't throw - notification failure shouldn't break the flow
-    }
+
+    // Only reached when: no Player ID stored, or Player ID call threw an exception.
+    await sendOneSignalNotification([userId], notification, true);
+    console.log(`[sendNotificationToUser] ✅ sent to ${userId} via external user ID`);
   } catch (error: any) {
-    console.error("Error sending notification to user:", error);
-    // Don't throw - notification failure shouldn't break the flow
-    console.error("Notification will be skipped, but operation will continue");
+    console.error("[sendNotificationToUser] failed (non-critical):", error.message);
   }
 };
 
@@ -642,6 +601,14 @@ export const sendBookingStatusNotification = async (
         title: "Parcel Delivered",
         body: `Your parcel ${trackingNumber || bookingId} has been delivered successfully!`,
       },
+      DeliveryFailed: {
+        title: "Delivery Failed",
+        body: `Your parcel ${trackingNumber || bookingId} could not be delivered. We will attempt a return.`,
+      },
+      ReturnInProgress: {
+        title: "Return In Progress",
+        body: `Your parcel ${trackingNumber || bookingId} is being returned to the sender.`,
+      },
       Returned: {
         title: "Parcel Returned",
         body: `Your parcel ${trackingNumber || bookingId} has been returned.`,
@@ -720,5 +687,179 @@ export const sendPaymentStatusNotification = async (
   } catch (error: any) {
     // Don't throw error - notification failure shouldn't break payment flow
     console.error("Error sending payment status notification:", error);
+  }
+};
+
+/**
+ * Get rider's FCM token from the riders collection
+ */
+const getRiderFcmToken = async (riderId: string): Promise<string | null> => {
+  try {
+    const doc = await db.collection("riders").doc(riderId).get();
+    return (doc.data()?.fcmToken as string) || null;
+  } catch {
+    return null;
+  }
+};
+
+// Android notification channels are immutable once created on a device, so changing
+// the alert sound requires a new channel id. Keep this in sync with the rider app's
+// notifeeService.ts — both must name the same channel or the sound silently reverts.
+const JOB_OFFER_CHANNEL_ID = "job_offers_v3";
+// Resolves to android/app/src/main/res/raw/order_alert.* — no file extension here.
+const JOB_OFFER_SOUND = "order_alert";
+
+/**
+ * Send job offer via Firebase Cloud Messaging (rider app v2+)
+ * All data values must be strings for FCM.
+ */
+const sendJobOfferViaFCM = async (
+  fcmToken: string,
+  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; pickup: any; drop: any; parcelDetails?: any },
+  distanceKm?: number | null,
+  pickupToDropKm?: number | null
+): Promise<void> => {
+  const distText = distanceKm != null ? ` (${distanceKm.toFixed(1)} km away)` : "";
+  // Estimate ETAs at 15 km/h city speed
+  const pickupEtaMin = distanceKm != null ? Math.max(1, Math.round(distanceKm * 4)) : null;
+  const dropEtaMin = pickupToDropKm != null ? Math.max(1, Math.round(pickupToDropKm * 4)) : null;
+  const fareText = booking.fare != null ? `₹${booking.fare}` : "";
+  const routeText = `${booking.pickup?.city || "Pickup"} → ${booking.drop?.city || "Drop"}`;
+
+  // Data-only, deliberately. Adding a `notification` block made Android draw its
+  // own banner AND notifee draw the rich card — two notifications, and the first
+  // one consumed the channel's alert so the second arrived silently.
+  //
+  // This is safe now that the rider app registers setBackgroundMessageHandler at
+  // its JS entry (index.js). It previously registered inside the router, too late
+  // for the headless task, which is why the fallback existed at all.
+  await admin.messaging().send({
+    token: fcmToken,
+    data: {
+      type: "job_offer",
+      bookingId: booking.id,
+      trackingNumber: booking.trackingNumber ?? "",
+      fare: String(booking.fare ?? ""),
+      paymentMethod: booking.paymentMethod ?? "",
+      pickupCity: booking.pickup?.city ?? "",
+      dropCity: booking.drop?.city ?? "",
+      pickupAddress: booking.pickup?.address ?? "",
+      dropAddress: booking.drop?.address ?? "",
+      distanceKm: distanceKm != null ? String(distanceKm) : "",
+      pickupToDropKm: pickupToDropKm != null ? String(pickupToDropKm) : "",
+      pickupEtaMin: pickupEtaMin != null ? String(pickupEtaMin) : "",
+      dropEtaMin: dropEtaMin != null ? String(dropEtaMin) : "",
+      parcelType: booking.parcelDetails?.type ?? "",
+      parcelWeight: booking.parcelDetails?.weight != null ? String(booking.parcelDetails.weight) : "",
+      parcelNote: booking.parcelDetails?.description ?? "",
+      pickupLat: booking.pickup?.lat != null ? String(booking.pickup.lat) : "",
+      pickupLon: booking.pickup?.lon != null ? String(booking.pickup.lon) : "",
+      dropLat: booking.drop?.lat != null ? String(booking.drop.lat) : "",
+      dropLon: booking.drop?.lon != null ? String(booking.drop.lon) : "",
+    },
+    // Truly data-only. An `android.notification` block here is enough for FCM to
+    // render its own notification even with no top-level `notification`, which is
+    // what was producing a second card and stealing the channel's alert sound.
+    // notifee sets the channel and sound itself when it displays.
+    android: {
+      priority: "high",
+      ttl: 600000,
+    },
+  });
+};
+
+/**
+ * Send a job offer push notification to a specific rider.
+ * Uses FCM for riders on the new app; falls back to OneSignal for old app versions.
+ */
+export const sendJobOfferNotification = async (
+  riderId: string,
+  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; pickup: any; drop: any; parcelDetails?: any },
+  distanceKm?: number | null,
+  pickupToDropKm?: number | null
+): Promise<void> => {
+  try {
+    // FCM path — rider app v2+ with google-services.json
+    const fcmToken = await getRiderFcmToken(riderId);
+    if (fcmToken) {
+      await sendJobOfferViaFCM(fcmToken, booking, distanceKm, pickupToDropKm);
+      return;
+    }
+
+    // OneSignal fallback — riders still on old app build
+    const playerId = await getUserOneSignalPlayerId(riderId);
+    const distText = distanceKm != null ? ` (${distanceKm.toFixed(1)} km away)` : "";
+
+    const message: any = {
+      app_id: AppCreds.onesignal.appId,
+      headings: { en: "🚚 New Delivery Job" },
+      contents: {
+        en: `₹${booking.fare ?? "—"} · ${booking.pickup?.city} → ${booking.drop?.city}${distText}. Tap Accept to grab it!`,
+      },
+      data: {
+        type: "job_offer",
+        bookingId: booking.id,
+        trackingNumber: booking.trackingNumber,
+        fare: booking.fare,
+        pickupCity: booking.pickup?.city,
+        dropCity: booking.drop?.city,
+        pickupAddress: booking.pickup?.address,
+        dropAddress: booking.drop?.address,
+        distanceKm,
+        pickupToDropKm,
+      },
+      priority: 10,
+      android_visibility: 1,
+      android_channel_id: "job_offers",
+      ttl: 600,
+      buttons: [
+        { id: "accept_job", text: "✅ Accept" },
+        { id: "decline_job", text: "✗ Skip" },
+      ],
+    };
+
+    if (playerId) {
+      message.include_player_ids = [playerId];
+    } else {
+      message.include_external_user_ids = [riderId];
+    }
+
+    await axios.post(ONESIGNAL_API_URL, message, {
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Basic ${AppCreds.onesignal.restApiKey}`,
+      },
+      timeout: 10000,
+    });
+  } catch (e: any) {
+    console.error("[sendJobOfferNotification] failed:", e.message);
+  }
+};
+
+/**
+ * Notify all admin users that no rider accepted a job
+ */
+export const notifyAdminsNoRider = async (
+  bookingId: string,
+  trackingNumber?: string
+): Promise<void> => {
+  try {
+    const snapshot = await db.collection("users").where("role", "==", "admin").get();
+    const title = "No rider accepted job";
+    const body = `Booking ${trackingNumber || bookingId} has no rider. Please assign manually.`;
+
+    for (const doc of snapshot.docs) {
+      sendNotificationToUser(doc.id, {
+        title,
+        body,
+        data: {
+          type: "no_rider_accepted",
+          bookingId,
+          trackingNumber,
+        },
+      }).catch(() => {});
+    }
+  } catch (error: any) {
+    console.error("Error notifying admins (no rider):", error);
   }
 };

@@ -5,6 +5,7 @@
 
 import app from "./app";
 import { ENV } from "./config/env";
+import { seedDemoAccounts } from "./services/seedService";
 
 const PORT = ENV.PORT || 8080;
 const HOST = "0.0.0.0"; // Listen on all interfaces for device access
@@ -15,5 +16,8 @@ app.listen(PORT, HOST, () => {
   console.log(`🔗 Health check: http://localhost:${PORT}/health`);
   console.log(`📲 Device access: http://<your-ip>:${PORT}/health`);
   console.log(`   Make sure devices are on the same network`);
-});
 
+  seedDemoAccounts().catch((err) =>
+    console.error("🌱 Demo account seed failed:", err?.message || err)
+  );
+});

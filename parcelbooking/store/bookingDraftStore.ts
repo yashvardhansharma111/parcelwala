@@ -10,6 +10,9 @@ import { Address, ParcelDetails, PaymentMethod } from "../utils/types";
 export type Coords = { lat: number; lon: number };
 export type ServiceType = "hyperlocal" | "intercity";
 
+/** Where the sender's device was when they confirmed the pickup address. */
+export type SenderLocation = { lat: number; lon: number; accuracyM?: number };
+
 const emptyAddress = (phone = ""): Address => ({
   name: "",
   phone,
@@ -38,6 +41,8 @@ interface BookingDraftState {
   parcelDetails: ParcelDetails;
   couponCode: string;
   paymentMethod: PaymentMethod;
+  senderLocation: SenderLocation | null;
+  setSenderLocation: (loc: SenderLocation | null) => void;
   setServiceType: (serviceType: ServiceType) => void;
   setPickup: (pickup: Address, coords: Coords | null) => void;
   setDrop: (drop: Address, coords: Coords | null) => void;
@@ -56,6 +61,8 @@ export const useBookingDraftStore = create<BookingDraftState>((set) => ({
   parcelDetails: emptyParcel(),
   couponCode: "",
   paymentMethod: "cod",
+  senderLocation: null,
+  setSenderLocation: (senderLocation) => set({ senderLocation }),
   setServiceType: (serviceType) => set({ serviceType }),
   setPickup: (pickup, coords) => set({ pickup, pickupCoords: coords }),
   setDrop: (drop, coords) => set({ drop, dropCoords: coords }),
@@ -72,5 +79,6 @@ export const useBookingDraftStore = create<BookingDraftState>((set) => ({
       parcelDetails: emptyParcel(),
       couponCode: "",
       paymentMethod: "cod",
+      senderLocation: null,
     }),
 }));

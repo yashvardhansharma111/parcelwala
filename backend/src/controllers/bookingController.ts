@@ -18,18 +18,18 @@ export const createBooking = async (
 ): Promise<void> => {
   try {
     const userId = req.user!.uid;
-    const { pickup, drop, parcelDetails, fare, paymentMethod, couponCode, deliveryType, deliveryDate } = req.body;
+    const { pickup, drop, parcelDetails, fare, paymentMethod, couponCode, deliveryType, deliveryDate, senderLocation, serviceType } = req.body;
 
     // Validation
     if (!pickup || !drop || !parcelDetails) {
       throw createError("Pickup, drop, and parcel details are required", 400);
     }
 
-    if (!pickup.name || !pickup.phone || !pickup.address || !pickup.city || !pickup.state || !pickup.pincode) {
+    if (!pickup.name || !pickup.phone || !pickup.address || !pickup.city) {
       throw createError("Complete pickup address is required", 400);
     }
 
-    if (!drop.name || !drop.phone || !drop.address || !drop.city || !drop.state || !drop.pincode) {
+    if (!drop.name || !drop.phone || !drop.address || !drop.city) {
       throw createError("Complete drop address is required", 400);
     }
 
@@ -51,6 +51,8 @@ export const createBooking = async (
       couponCode,
       deliveryType,
       deliveryDate,
+      senderLocation,
+      serviceType,
     });
 
     res.status(201).json({
@@ -82,15 +84,103 @@ export const getBookingById = async (
       throw createError("Booking not found", 404);
     }
 
-    // Check if user has permission (own booking or admin)
-    if (booking.userId !== userId && userRole !== "admin") {
+    // Check if user has permission (own booking, admin, or assigned rider)
+    if (
+      booking.userId !== userId &&
+      userRole !== "admin" &&
+      !(userRole === "rider" && booking.riderId === userId)
+    ) {
       throw createError("Unauthorized to access this booking", 403);
     }
 
+    // Enrich with rider's current location so the customer can compute ETA
+    let riderLastLocation: { lat: number; lon: number; updatedAt?: any } | null = null;
+    if ((booking as any).riderId && !["Delivered", "Cancelled", "Returned"].includes((booking as any).status)) {
+      try {
+        const { db } = await import("../config/firebase");
+        const riderDoc = await db.collection("riders").doc((booking as any).riderId).get();
+        const rd = riderDoc.data();
+        if (rd?.lastLocation?.lat != null) {
+          riderLastLocation = {
+            lat: rd.lastLocation.lat,
+            lon: rd.lastLocation.lon,
+            updatedAt: rd.lastLocation.updatedAt?.toDate?.() || null,
+          };
+        }
+      } catch { /* non-critical */ }
+    }
+
+    // Admins and the assigned rider keep the real contact; the customer loses it
+    // once the job is finished.
+    const forViewer =
+      userRole === "admin" || (userRole === "rider" && booking.riderId === userId)
+        ? (booking as any)
+        : bookingService.stripRiderContact(booking as any);
+
     res.json({
       success: true,
-      data: { booking },
+      data: { booking: { ...forViewer, riderLastLocation } },
     });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+export const rateBooking = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.uid;
+    const { rating, note } = req.body;
+
+    if (!rating || Number(rating) < 1 || Number(rating) > 5) {
+      throw createError("rating must be between 1 and 5", 400);
+    }
+
+    const { db } = await import("../config/firebase");
+    const adminFb = await import("firebase-admin");
+    const doc = await db.collection("bookings").doc(id).get();
+    if (!doc.exists) throw createError("Booking not found", 404);
+    if (doc.data()!.userId !== userId) throw createError("Unauthorized", 403);
+
+    await db.collection("bookings").doc(id).update({
+      customerRating: Number(rating),
+      customerRatingNote: String(note || "").trim(),
+      customerRatedAt: adminFb.firestore.FieldValue.serverTimestamp(),
+    });
+
+    res.json({ success: true, message: "Rating submitted" });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Get live tracking for a booking (customer/admin)
+ * GET /bookings/:id/tracking
+ */
+export const getBookingTracking = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.uid;
+    const userRole = req.user!.role;
+
+    const booking = await bookingService.getBookingById(id);
+    if (!booking) throw createError("Booking not found", 404);
+
+    if (booking.userId !== userId && userRole !== "admin") {
+      throw createError("Unauthorized", 403);
+    }
+
+    const tracking = await bookingService.getBookingTracking(id);
+    res.json({ success: true, data: { tracking } });
   } catch (error: any) {
     next(error);
   }
@@ -127,7 +217,7 @@ export const getUserBookings = async (
       res.json({
         success: true,
         data: {
-          bookings: validBookings,
+          bookings: validBookings.map(bookingService.stripRiderContact),
           hasMore: result.hasMore,
           lastDocId: validBookings.length > 0 ? validBookings[validBookings.length - 1].id : undefined,
         },
@@ -140,7 +230,8 @@ export const getUserBookings = async (
     res.json({
       success: true,
       data: {
-        bookings: result.bookings,
+        // Past orders must not keep exposing the rider's number.
+        bookings: result.bookings.map(bookingService.stripRiderContact),
         hasMore: result.hasMore,
         lastDocId: result.lastDocId,
       },
@@ -160,11 +251,12 @@ export const getAllBookings = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { status, paymentStatus, limit, lastDocId } = req.query;
+    const { status, paymentStatus, assignmentStatus, limit, lastDocId } = req.query;
 
     const filters: {
       status?: bookingService.BookingStatus;
       paymentStatus?: bookingService.PaymentStatus;
+      assignmentStatus?: bookingService.AssignmentStatus;
     } = {};
 
     if (status) {
@@ -173,6 +265,10 @@ export const getAllBookings = async (
 
     if (paymentStatus) {
       filters.paymentStatus = paymentStatus as bookingService.PaymentStatus;
+    }
+
+    if (assignmentStatus) {
+      filters.assignmentStatus = assignmentStatus as bookingService.AssignmentStatus;
     }
 
     const result = await bookingService.getAllBookings(filters, {
@@ -319,9 +415,11 @@ export const getBookingByTrackingNumber = async (
       throw createError("Booking not found", 404);
     }
 
+    // This route is public — anyone with a tracking number reaches it, so the
+    // rider's contact must never survive past the end of the job here.
     res.json({
       success: true,
-      data: { booking },
+      data: { booking: bookingService.stripRiderContact(booking as any) },
     });
   } catch (error: any) {
     next(error);
@@ -438,7 +536,6 @@ export const updatePODSignature = async (
 
 /**
  * Get booking statistics (Admin only)
- * GET /bookings/admin/statistics
  */
 export const getBookingStatistics = async (
   req: Request,
@@ -447,12 +544,113 @@ export const getBookingStatistics = async (
 ): Promise<void> => {
   try {
     const statistics = await bookingService.getBookingStatistics();
-
-    res.json({
-      success: true,
-      data: { statistics },
-    });
+    res.json({ success: true, data: { statistics } });
   } catch (error: any) {
+    next(error);
+  }
+};
+
+export const cancelBooking = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { reason } = req.body;
+    if (!reason) throw createError("reason is required", 400);
+    const { cancelBooking: doCancel } = await import("../services/cancellationService");
+    const result = await doCancel(id, "customer", reason, req.user!.uid);
+    res.json({ success: true, data: result });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const adminCancelBooking = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { reason, note } = req.body;
+    if (!reason) throw createError("reason is required", 400);
+    const { cancelBooking: doCancel } = await import("../services/cancellationService");
+    const result = await doCancel(id, "admin", reason, req.user!.uid, note);
+    res.json({ success: true, data: result });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const resendPickupOtp = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    await bookingService.resendPickupOtp(id, "customer");
+    res.json({ success: true, message: "Pickup OTP resent" });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const resendDropOtp = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    await bookingService.resendDropOtp(id, "customer");
+    res.json({ success: true, message: "Delivery OTP resent to recipient" });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const adminOverrideOtp = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { otpType } = req.body;
+    if (otpType !== "pickup" && otpType !== "drop") throw createError("otpType must be pickup or drop", 400);
+    const booking = await bookingService.adminOverrideOtp(id, otpType, req.user!.uid);
+    res.json({ success: true, data: { booking }, message: `${otpType} OTP manually verified` });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getUnsettledCod = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { getUnsettledCod: getUnsettled } = await import("../services/earningsService");
+    const records = await getUnsettled();
+    res.json({ success: true, data: { records } });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const settleCod = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const booking = await bookingService.getBookingById(id);
+    if (!booking) throw createError("Booking not found", 404);
+    const { settleCod: doSettle } = await import("../services/earningsService");
+    await doSettle(booking.riderId!, id, booking.fare || 0, req.user!.uid);
+    res.json({ success: true, message: "COD marked as settled" });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getWithdrawalRequests = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { getAllWithdrawalRequests } = await import("../services/earningsService");
+    const { status } = req.query;
+    const requests = await getAllWithdrawalRequests(status as any);
+    res.json({ success: true, data: { requests } });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const processWithdrawal = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { action, utrRef } = req.body;
+    if (!["approve", "reject", "paid"].includes(action)) throw createError("Invalid action", 400);
+    const { processWithdrawal: doProcess } = await import("../services/earningsService");
+    await doProcess(id, action, req.user!.uid, utrRef);
+    res.json({ success: true, message: `Withdrawal ${action}d` });
+  } catch (error) {
     next(error);
   }
 };

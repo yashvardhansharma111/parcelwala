@@ -562,6 +562,25 @@ export const mapApi = {
   },
 
   /**
+   * Check whether a coordinate falls inside a service area.
+   * Returns serviceable:true when no areas are configured.
+   */
+  checkServiceability: async (
+    lat: number,
+    lon: number
+  ): Promise<{
+    serviceable: boolean;
+    areaName?: string;
+    blockedBy?: string;
+    unconfigured?: boolean;
+  }> => {
+    return await apiRequest("/map/serviceability", {
+      method: "POST",
+      body: JSON.stringify({ lat, lon }),
+    });
+  },
+
+  /**
    * Get all cities (Public endpoint - no auth required)
    */
   getCities: async (): Promise<{

@@ -17,6 +17,9 @@ import {
   getUserById,
   getUserByPhoneNumber,
 } from "../services/userService";
+import { selfRegisterRider } from "../services/riderService";
+import { db } from "../config/firebase";
+import * as admin from "firebase-admin";
 import { createError } from "../utils/errorHandler";
 
 /**
@@ -53,10 +56,12 @@ export const sendOtp = async (
       return phone.startsWith("+") ? phone : `+91${phone}`;
     };
     const normalizedPhone = normalizePhone(phoneNumber);
-    const isDemoUser = normalizedPhone === "+919999999999";
 
-    // Check if user exists with this phone number
-    const existingUser = await getUserByPhoneNumber(phoneNumber);
+    // Check if user exists with this phone number (try normalized form too)
+    let existingUser = await getUserByPhoneNumber(phoneNumber);
+    if (!existingUser && normalizedPhone !== phoneNumber) {
+      existingUser = await getUserByPhoneNumber(normalizedPhone);
+    }
     
     // Check if this is a signup request (name is provided)
     const isSignupRequest = name && typeof name === "string" && name.trim().length > 0;
@@ -117,23 +122,14 @@ export const verifyOtp = async (
       return phone.startsWith("+") ? phone : `+91${phone}`;
     };
     const normalizedPhone = normalizePhone(phoneNumber);
-    const isDemoUser = normalizedPhone === "+919999999999";
 
     // Validate OTP format (6 digits for all users)
     if (!otp || typeof otp !== "string") {
       throw createError("OTP is required", 400);
     }
-    
-    if (isDemoUser) {
-      // Demo user must use 6-digit OTP "000000"
-      if (otp.length !== 6 || otp !== "000000") {
-        throw createError("Invalid OTP. Please use 000000 for demo user.", 400);
-      }
-    } else {
-      // Regular users need 6-digit OTP
-      if (otp.length !== 6) {
-        throw createError("Valid 6-digit OTP is required", 400);
-      }
+
+    if (otp.length !== 6) {
+      throw createError("Valid 6-digit OTP is required", 400);
     }
 
     // Verify OTP
@@ -144,8 +140,11 @@ export const verifyOtp = async (
       throw createError("Invalid or expired OTP. Please request a new OTP.", 401);
     }
 
-    // Check if user exists
-    const existingUser = await getUserByPhoneNumber(phoneNumber);
+    // Check if user exists (normalized phone used by seed)
+    let existingUser = await getUserByPhoneNumber(phoneNumber);
+    if (!existingUser && normalizedPhone !== phoneNumber) {
+      existingUser = await getUserByPhoneNumber(normalizedPhone);
+    }
     
     // If user doesn't exist and name is not provided, tell them to sign up
     if (!existingUser && (!name || typeof name !== "string" || name.trim().length === 0)) {
@@ -157,8 +156,11 @@ export const verifyOtp = async (
       });
     }
 
-    // Create or get user (name is optional for existing users, required for new)
-    const user = await createOrGetUser(phoneNumber, name?.trim());
+    // Create or get user (prefer seeded +91 format)
+    const user = await createOrGetUser(
+      existingUser?.phoneNumber || normalizedPhone,
+      name?.trim()
+    );
 
     // Generate tokens
     const tokenPayload = {
@@ -279,6 +281,136 @@ export const logout = async (
         message: "Logged out successfully",
       });
     }
+    next(error);
+  }
+};
+
+const normalizePhone = (phone: string): string => {
+  const digits = phone.replace(/\D/g, "");
+  if (digits.startsWith("91") && digits.length === 12) return `+91${digits.slice(2)}`;
+  if (digits.length === 10) return `+91${digits}`;
+  return phone.startsWith("+") ? phone : `+91${phone}`;
+};
+
+/**
+ * Send OTP for rider login — only succeeds if the phone has a rider account
+ * POST /auth/rider/login/send-otp
+ */
+export const riderLoginSendOtp = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { phoneNumber } = req.body;
+    if (!phoneNumber || typeof phoneNumber !== "string") {
+      throw createError("Phone number is required", 400);
+    }
+    const normalized = normalizePhone(phoneNumber);
+    const phoneRegex = /^\+91[6-9]\d{9}$/;
+    if (!phoneRegex.test(normalized)) {
+      throw createError("Enter a valid 10-digit Indian mobile number", 400);
+    }
+
+    const existing = await getUserByPhoneNumber(normalized);
+    if (!existing || existing.role !== "rider") {
+      return res.status(200).json({
+        success: true,
+        data: { requiresRegistration: true },
+        message: "No rider account found for this number.",
+      });
+    }
+
+    await sendOTP(normalized);
+    res.status(200).json({ success: true, data: {}, message: "OTP sent successfully" });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Send OTP for rider self-registration
+ * POST /auth/rider/send-otp
+ */
+export const riderSendOtp = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { phoneNumber } = req.body;
+    if (!phoneNumber || typeof phoneNumber !== "string") {
+      throw createError("Phone number is required", 400);
+    }
+    const normalized = normalizePhone(phoneNumber);
+    const phoneRegex = /^\+91[6-9]\d{9}$/;
+    if (!phoneRegex.test(normalized)) {
+      throw createError("Enter a valid 10-digit Indian mobile number", 400);
+    }
+
+    const existing = await getUserByPhoneNumber(normalized);
+    if (existing?.role === "rider") {
+      // Check if this is a partial self-registration (never submitted KYC)
+      const riderDoc = await db.collection("riders").doc(existing.id).get();
+      const isSelfPending = riderDoc.exists &&
+        riderDoc.data()?.selfRegistered === true &&
+        riderDoc.data()?.kycStatus === "pending";
+
+      if (isSelfPending) {
+        // Let them login to continue their incomplete registration
+        throw createError(
+          "You have an incomplete registration. Please use the Login screen to continue where you left off.",
+          400
+        );
+      }
+      throw createError("This number is already registered as a rider. Please login.", 400);
+    }
+
+    await sendOTP(normalized);
+    res.status(200).json({ success: true, message: "OTP sent successfully" });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+/**
+ * Verify OTP and create rider account (self-registration)
+ * POST /auth/rider/register
+ */
+export const riderRegister = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { phoneNumber, otp, name } = req.body;
+
+    if (!phoneNumber || typeof phoneNumber !== "string") throw createError("Phone number is required", 400);
+    if (!otp || typeof otp !== "string" || otp.length !== 6) throw createError("Valid 6-digit OTP is required", 400);
+    if (!name || typeof name !== "string" || !name.trim()) throw createError("Full name is required", 400);
+
+    const normalized = normalizePhone(phoneNumber);
+
+    const isValid = verifyOTP(normalized, otp);
+    if (!isValid) throw createError("Invalid or expired OTP. Please request a new OTP.", 401);
+
+    const existing = await getUserByPhoneNumber(normalized);
+    if (existing?.role === "rider") {
+      throw createError("Already registered as a rider. Please login.", 400);
+    }
+
+    // Create/update user with role "rider"
+    const user = await createOrGetUser(normalized, name.trim());
+    await db.collection("users").doc(user.id).update({
+      role: "rider",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    // Create pending rider document
+    await selfRegisterRider(user.id, name.trim(), normalized);
+
+    const tokenPayload = { uid: user.id, phoneNumber: normalized, role: "rider" as const };
+    const accessToken = generateAccessToken(tokenPayload);
+    const refreshToken = generateRefreshToken(tokenPayload);
+    await updateRefreshToken(user.id, refreshToken);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        user: { id: user.id, phoneNumber: normalized, name: name.trim(), role: "rider" },
+        accessToken,
+        refreshToken,
+      },
+    });
+  } catch (error: any) {
     next(error);
   }
 };

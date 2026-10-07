@@ -55,7 +55,7 @@ export default function OrdersTab() {
               onPress={() =>
                 router.push({
                   pathname: "/(customer)/booking/track",
-                  params: { id: item.trackingNumber || item.id },
+                  params: { id: item.id },
                 } as any)
               }
             >

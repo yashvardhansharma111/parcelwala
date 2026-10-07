@@ -19,6 +19,7 @@ export interface Coupon {
   validFrom: Date;
   validUntil: Date;
   isActive: boolean;
+  firstOrderOnly?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -35,6 +36,7 @@ export const createCoupon = async (couponData: {
   maxUsage?: number;
   validFrom: Date;
   validUntil: Date;
+  firstOrderOnly?: boolean;
 }): Promise<Coupon> => {
   try {
     // Validate code format (uppercase, alphanumeric)
@@ -95,6 +97,9 @@ export const createCoupon = async (couponData: {
     }
     if (couponData.maxUsage !== undefined && couponData.maxUsage !== null) {
       firestoreData.maxUsage = couponData.maxUsage;
+    }
+    if (couponData.firstOrderOnly) {
+      firestoreData.firstOrderOnly = true;
     }
 
     await couponRef.set(firestoreData);
@@ -288,7 +293,8 @@ export const deleteCoupon = async (couponId: string): Promise<void> => {
  */
 export const validateCoupon = async (
   code: string,
-  orderAmount: number
+  orderAmount: number,
+  userId?: string
 ): Promise<{
   isValid: boolean;
   coupon?: Coupon;
@@ -367,6 +373,23 @@ export const validateCoupon = async (
         discountAmount: 0,
         message: "Coupon usage limit reached",
       };
+    }
+
+    // First-order-only check
+    if (coupon.firstOrderOnly && userId) {
+      const prior = await db
+        .collection("bookings")
+        .where("userId", "==", userId)
+        .where("status", "not-in", ["Cancelled"])
+        .limit(1)
+        .get();
+      if (!prior.empty) {
+        return {
+          isValid: false,
+          discountAmount: 0,
+          message: "This coupon is valid for first order only",
+        };
+      }
     }
 
     // Calculate discount amount

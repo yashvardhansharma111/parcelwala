@@ -14,6 +14,8 @@ export const createBooking = async (
     couponCode?: string;
     deliveryType?: "sameDay" | "later";
     deliveryDate?: string;
+    senderLocation?: { lat: number; lon: number; accuracyM?: number };
+    serviceType?: "hyperlocal" | "intercity";
   }
 ): Promise<Booking> => {
   try {
@@ -25,6 +27,14 @@ export const createBooking = async (
       paymentMethod: bookingData.paymentMethod,
     };
     
+    if (bookingData.senderLocation) {
+      requestBody.senderLocation = bookingData.senderLocation;
+    }
+
+    if (bookingData.serviceType) {
+      requestBody.serviceType = bookingData.serviceType;
+    }
+
     if (bookingData.couponCode) {
       requestBody.couponCode = bookingData.couponCode;
     }

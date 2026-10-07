@@ -42,6 +42,8 @@ export const initiatePayment = async (
     parcelDetails: any;
     fare: number;
     couponCode?: string;
+    serviceType?: "hyperlocal" | "intercity";
+    senderLocation?: { lat: number; lon: number; accuracyM?: number };
   }
 ): Promise<{ paymentUrl: string; transactionId: string }> => {
   try {

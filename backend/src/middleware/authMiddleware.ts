@@ -15,11 +15,39 @@ declare global {
       user?: {
         uid: string;
         phoneNumber: string;
-        role: "admin" | "customer";
+        role: "admin" | "customer" | "rider";
       };
     }
   }
 }
+
+/**
+ * Populates req.user when a valid token is present, but never rejects.
+ *
+ * For endpoints that are public by design yet behave differently for a known
+ * user — coupon validation needs the user id to apply first-order-only rules,
+ * but must still work for a guest checking a code.
+ */
+export const optionalAuthenticate = async (
+  req: Request,
+  _res: Response,
+  next: NextFunction
+) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith("Bearer ")) {
+      const payload = verifyAccessToken(authHeader.substring(7));
+      req.user = {
+        uid: payload.uid,
+        phoneNumber: payload.phoneNumber,
+        role: payload.role,
+      };
+    }
+  } catch {
+    // Expired or malformed token — carry on as an anonymous request.
+  }
+  next();
+};
 
 export const authenticate = async (
   req: Request,

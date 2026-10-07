@@ -18,6 +18,8 @@ interface TempBookingData {
   fare: number;
   paymentMethod: "online";
   couponCode?: string;
+  serviceType?: "hyperlocal" | "intercity";
+  senderLocation?: { lat: number; lon: number; accuracyM?: number };
   merchantReferenceId: string;
   bookingId?: string; // Set after booking is created
   createdAt: Date;
@@ -34,6 +36,8 @@ export const storeTempBookingData = async (
     parcelDetails: any;
     fare: number;
     couponCode?: string;
+    serviceType?: "hyperlocal" | "intercity";
+    senderLocation?: { lat: number; lon: number; accuracyM?: number };
   },
   merchantReferenceId: string
 ): Promise<string> => {
@@ -68,6 +72,11 @@ export const storeTempBookingData = async (
     if (bookingData.couponCode !== undefined && bookingData.couponCode !== null) {
       tempData.couponCode = bookingData.couponCode;
     }
+
+    // Carried across the payment round-trip. Without these, an online intercity
+    // booking would come back looking hyperlocal and get dispatched to riders.
+    if (bookingData.serviceType) tempData.serviceType = bookingData.serviceType;
+    if (bookingData.senderLocation) tempData.senderLocation = bookingData.senderLocation;
 
     // Store with TTL of 1 hour (booking should be created within payment window)
     await db.collection("temp_bookings").doc(tempId).set({
@@ -166,6 +175,8 @@ export interface Address {
   state: string;
   pincode: string;
   landmark?: string;
+  lat?: number;
+  lon?: number;
 }
 
 export interface ParcelDetails {
@@ -180,9 +191,20 @@ export interface ParcelDetails {
   value?: number;
 }
 
-export type BookingStatus = "PendingPayment" | "Created" | "Picked" | "Shipped" | "Delivered" | "Returned" | "Cancelled";
+export type BookingStatus = "PendingPayment" | "Created" | "Picked" | "Shipped" | "Delivered" | "DeliveryFailed" | "ReturnInProgress" | "Returned" | "Cancelled";
 export type PaymentStatus = "pending" | "paid" | "failed" | "refunded";
 export type PaymentMethod = "cod" | "online"; // Cash on Delivery or Online Payment
+export type AssignmentStatus = "unassigned" | "offered" | "assigned" | "completed" | "no_rider";
+
+/** Fine-grained rider trip steps (customer-facing status still Created/Picked/Shipped/Delivered) */
+export type RiderPhase =
+  | "assigned"
+  | "arrived_pickup"
+  | "pickup_verified"
+  | "started"
+  | "reached_drop"
+  | "drop_verified"
+  | "delivered";
 
 export interface Booking {
   id: string;
@@ -195,6 +217,8 @@ export interface Booking {
   paymentMethod?: PaymentMethod; // Added payment method
   fare?: number;
   deliveryType?: string; // Added delivery type
+  /** Which product the booking came from. Intercity is dispatched by admin, not riders. */
+  serviceType?: "hyperlocal" | "intercity";
   deliveryDate?: Date; // Added delivery date
   podSignature?: string; // Proof of delivery signature
   podSignedBy?: string; // Who signed the POD
@@ -203,33 +227,161 @@ export interface Booking {
   updatedAt: Date;
   trackingNumber?: string;
   returnReason?: string;
+  // Rider assignment
+  riderId?: string;
+  riderName?: string;
+  riderPhone?: string;
+  assignmentStatus?: AssignmentStatus;
+  offeredTo?: string[];
+  assignedAt?: Date;
+  offerExpiresAt?: Date;
+  // COD collection by rider
+  codCollected?: boolean;
+  codCollectedAt?: Date;
+  codCollectedBy?: string;
+  codSettlementStatus?: "pending" | "settled" | "not_applicable";
+  codSettledAt?: Date;
+  codSettledBy?: string;
+  // Trip OTPs + phase
+  riderPhase?: RiderPhase;
+  pickupOtp?: string;
+  dropOtp?: string;
+  pickupOtpVerified?: boolean;
+  dropOtpVerified?: boolean;
+  dropOtpAttempts?: number;
+  dropOtpResendCount?: number;
+  pickupOtpResendCount?: number;
+  // Waiting time
+  arrivedPickupAt?: Date;
+  arrivedDropAt?: Date;
+  waitingChargePickup?: number;
+  waitingChargeDrop?: number;
+  // Failed delivery / return
+  deliveryAttempts?: number;
+  lastFailedAttemptAt?: Date;
+  failedDeliveryReason?: string;
+  returnInitiatedAt?: Date;
   returnedAt?: Date;
+  // Cancellation
+  cancelledBy?: "customer" | "rider" | "admin";
+  cancellationReason?: string;
+  cancellationFee?: number;
+  refundAmount?: number;
+  cancelledAt?: Date;
+  // Timeline audit trail
+  timeline?: Array<{ status: string; note?: string; actorId?: string; actorRole?: string; timestamp: string }>;
+  // Proof of delivery
+  pickupPhotoUrl?: string;
+  deliveryPhotoUrl?: string;
+  // Assignment
+  offeredAt?: Date;
+  noRiderAvailableAt?: Date;
 }
 
+/** Map Firestore booking doc to Booking */
+/** Statuses after which there is no live job left to coordinate. */
+export const isJobOver = (status?: string): boolean =>
+  ["Delivered", "Cancelled", "Returned", "DeliveryFailed"].includes(status || "");
+
 /**
- * Generate a unique booking ID in format: PW-DD-MM-YYYY-XXX
- * Where XXX is a 3-digit unique number for that day
+ * Withhold the rider's number once the job is finished.
+ *
+ * The number is shared so the two can coordinate a live delivery, not as a
+ * permanent record — keeping it visible afterwards lets a customer contact a
+ * rider indefinitely, off-platform. This mirrors the rider losing sight of the
+ * customer's number on past jobs.
+ *
+ * Applied at the customer boundary, never inside mapBookingDoc: dispatch and the
+ * rider's own endpoints legitimately need the real value.
+ */
+export const stripRiderContact = <T extends { status?: string; riderPhone?: string }>(
+  booking: T
+): T => (isJobOver(booking.status) ? { ...booking, riderPhone: undefined } : booking);
+
+export const mapBookingDoc = (id: string, data: any): Booking => ({
+  id,
+  userId: data.userId,
+  pickup: data.pickup,
+  drop: data.drop,
+  parcelDetails: data.parcelDetails,
+  status: data.status,
+  paymentStatus: data.paymentStatus,
+  paymentMethod: data.paymentMethod,
+  fare: data.fare,
+  deliveryType: data.deliveryType,
+  serviceType: data.serviceType,
+  deliveryDate: data.deliveryDate?.toDate?.() || data.deliveryDate,
+  podSignature: data.podSignature,
+  podSignedBy: data.podSignedBy,
+  podSignedAt: data.podSignedAt?.toDate?.() || data.podSignedAt,
+  trackingNumber: data.trackingNumber,
+  returnReason: data.returnReason,
+  createdAt: data.createdAt?.toDate?.() || new Date(),
+  updatedAt: data.updatedAt?.toDate?.() || new Date(),
+  riderId: data.riderId,
+  riderName: data.riderName,
+  riderPhone: data.riderPhone,
+  assignmentStatus: data.assignmentStatus,
+  offeredTo: data.offeredTo,
+  assignedAt: data.assignedAt?.toDate?.() || data.assignedAt,
+  offerExpiresAt: data.offerExpiresAt?.toDate?.() || data.offerExpiresAt,
+  codCollected: data.codCollected,
+  codCollectedAt: data.codCollectedAt?.toDate?.() || data.codCollectedAt,
+  codCollectedBy: data.codCollectedBy,
+  codSettlementStatus: data.codSettlementStatus,
+  codSettledAt: data.codSettledAt?.toDate?.(),
+  codSettledBy: data.codSettledBy,
+  riderPhase: data.riderPhase,
+  pickupOtp: data.pickupOtp,
+  dropOtp: data.dropOtp,
+  pickupOtpVerified: data.pickupOtpVerified === true,
+  dropOtpVerified: data.dropOtpVerified === true,
+  dropOtpAttempts: data.dropOtpAttempts || 0,
+  dropOtpResendCount: data.dropOtpResendCount || 0,
+  pickupOtpResendCount: data.pickupOtpResendCount || 0,
+  arrivedPickupAt: data.arrivedPickupAt?.toDate?.(),
+  arrivedDropAt: data.arrivedDropAt?.toDate?.(),
+  waitingChargePickup: data.waitingChargePickup,
+  waitingChargeDrop: data.waitingChargeDrop,
+  deliveryAttempts: data.deliveryAttempts || 0,
+  lastFailedAttemptAt: data.lastFailedAttemptAt?.toDate?.(),
+  failedDeliveryReason: data.failedDeliveryReason,
+  returnInitiatedAt: data.returnInitiatedAt?.toDate?.(),
+  returnedAt: data.returnedAt?.toDate?.(),
+  cancelledBy: data.cancelledBy,
+  cancellationReason: data.cancellationReason,
+  cancellationFee: data.cancellationFee,
+  refundAmount: data.refundAmount,
+  cancelledAt: data.cancelledAt?.toDate?.(),
+  timeline: data.timeline || [],
+  pickupPhotoUrl: data.pickupPhotoUrl,
+  deliveryPhotoUrl: data.deliveryPhotoUrl,
+  offeredAt: data.offeredAt?.toDate?.(),
+  noRiderAvailableAt: data.noRiderAvailableAt?.toDate?.(),
+});
+
+/**
+ * Generate a unique booking ID in format: PW-DDMMYY-XXXX
+ * e.g. PW-270726-0001
  */
 const generateBookingId = async (): Promise<string> => {
   const now = new Date();
   const day = String(now.getDate()).padStart(2, "0");
   const month = String(now.getMonth() + 1).padStart(2, "0");
-  const year = now.getFullYear();
-  const dateStr = `${day}-${month}-${year}`;
-  
-  // Get count of bookings created today to generate unique 3-digit number
+  const year = String(now.getFullYear()).slice(-2);
+  const dateStr = `${day}${month}${year}`;
+
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  
+
   const todayBookings = await db
     .collection("bookings")
     .where("createdAt", ">=", admin.firestore.Timestamp.fromDate(startOfDay))
     .where("createdAt", "<", admin.firestore.Timestamp.fromDate(endOfDay))
     .get();
-  
-  // Generate 3-digit unique number (001-999)
-  const sequenceNumber = (todayBookings.size + 1).toString().padStart(3, "0");
-  
+
+  const sequenceNumber = (todayBookings.size + 1).toString().padStart(4, "0");
+
   return `PW-${dateStr}-${sequenceNumber}`;
 };
 
@@ -254,9 +406,70 @@ export const createBooking = async (
     couponCode?: string;
     deliveryType?: "sameDay" | "later";
     deliveryDate?: string;
+    serviceType?: "hyperlocal" | "intercity";
+    /** Where the sender's device was when they booked, for the pickup proximity check. */
+    senderLocation?: { lat: number; lon: number; accuracyM?: number };
   }
 ): Promise<Booking> => {
   try {
+    // How far the sender was from the pickup when they booked. This used to be a
+    // hard limit, which blocked legitimate bookings — arranging a pickup in another
+    // city, or on behalf of family, is normal use. It is now recorded rather than
+    // enforced, so ops can still spot a pattern of remote bookings without any
+    // customer being stopped at the door.
+    let senderDistanceM: number | null = null;
+    if (
+      bookingData.senderLocation &&
+      bookingData.pickup.lat != null &&
+      bookingData.pickup.lon != null
+    ) {
+      const { lat, lon } = bookingData.senderLocation;
+      if (typeof lat === "number" && typeof lon === "number") {
+        const { calculateDistance } = await import("./distanceService");
+        senderDistanceM = Math.round(
+          calculateDistance(
+            { lat, lon },
+            { lat: bookingData.pickup.lat as number, lon: bookingData.pickup.lon as number }
+          ) * 1000
+        );
+      }
+    }
+
+    // Both ends must be serviceable. This covers the service-area allowlist and
+    // the restricted-area carve-outs in one call; with no areas configured it
+    // passes everything through, so the check is inert until an admin defines one.
+    const { isLocationServiceable } = await import("./serviceAreaService");
+
+    if (bookingData.pickup.lat != null && bookingData.pickup.lon != null) {
+      const check = await isLocationServiceable(
+        bookingData.pickup.lat as number,
+        bookingData.pickup.lon as number
+      );
+      if (!check.serviceable) {
+        throw createError(
+          check.blockedBy
+            ? `We're not available in ${check.blockedBy}. Please choose a different pickup location.`
+            : "We're not available at this pickup location yet. Please choose an address inside our service area.",
+          400
+        );
+      }
+    }
+
+    if (bookingData.drop.lat != null && bookingData.drop.lon != null) {
+      const check = await isLocationServiceable(
+        bookingData.drop.lat as number,
+        bookingData.drop.lon as number
+      );
+      if (!check.serviceable) {
+        throw createError(
+          check.blockedBy
+            ? `We're not available in ${check.blockedBy}. Please choose a different drop location.`
+            : "We're not available at this drop location yet. Please choose an address inside our service area.",
+          400
+        );
+      }
+    }
+
     const trackingNumber = await generateTrackingNumber();
     const now = new Date();
 
@@ -269,6 +482,24 @@ export const createBooking = async (
     // For online payment, set status to PendingPayment until payment is confirmed
     if (bookingData.paymentMethod === "online") {
       bookingStatus = "PendingPayment";
+    }
+
+    // Validate and apply coupon discount before saving
+    let finalFare = bookingData.fare;
+    let couponDiscount = 0;
+    let appliedCouponId: string | undefined;
+
+    if (bookingData.couponCode && bookingData.couponCode.trim() && finalFare != null) {
+      const { validateCoupon } = await import("./couponService");
+      const couponResult = await validateCoupon(bookingData.couponCode.trim(), finalFare, userId);
+      if (couponResult.isValid && couponResult.coupon) {
+        couponDiscount = couponResult.discountAmount;
+        finalFare = Math.max(0, finalFare - couponDiscount);
+        appliedCouponId = couponResult.coupon.id;
+      } else {
+        // Invalid coupon — fail fast so the customer knows before the booking is created
+        throw createError(couponResult.message || "Invalid coupon code", 400);
+      }
     }
 
     // Build booking data, excluding undefined values
@@ -285,8 +516,16 @@ export const createBooking = async (
     };
 
     // Only add fare if it's defined (not undefined)
-    if (bookingData.fare !== undefined) {
-      bookingData_1.fare = bookingData.fare;
+    if (finalFare !== undefined) {
+      bookingData_1.fare = finalFare;
+    }
+
+    // Store coupon info when a discount was applied
+    if (bookingData.couponCode && bookingData.couponCode.trim()) {
+      bookingData_1.couponCode = bookingData.couponCode.trim().toUpperCase();
+    }
+    if (couponDiscount > 0) {
+      bookingData_1.couponDiscount = couponDiscount;
     }
 
     // Add payment method if provided (not undefined or null)
@@ -294,19 +533,30 @@ export const createBooking = async (
       bookingData_1.paymentMethod = bookingData.paymentMethod;
     }
 
-    // Add coupon code if provided (not undefined, null, or empty string)
-    if (bookingData.couponCode !== undefined && bookingData.couponCode !== null && bookingData.couponCode !== "") {
-      bookingData_1.couponCode = bookingData.couponCode;
-    }
-
     // Add delivery type if provided
     if (bookingData.deliveryType !== undefined && bookingData.deliveryType !== null) {
       bookingData_1.deliveryType = bookingData.deliveryType;
     }
 
+    // Defaults to hyperlocal so existing clients that don't send it keep being
+    // dispatched to riders exactly as before.
+    bookingData_1.serviceType =
+      bookingData.serviceType === "intercity" ? "intercity" : "hyperlocal";
+
     // Add delivery date if provided
     if (bookingData.deliveryDate !== undefined && bookingData.deliveryDate !== null && bookingData.deliveryDate !== "") {
       bookingData_1.deliveryDate = admin.firestore.Timestamp.fromDate(new Date(bookingData.deliveryDate));
+    }
+
+    // Assignment defaults for dispatch
+    bookingData_1.assignmentStatus = "unassigned";
+
+    // Where the customer was standing when they booked. Recorded, never enforced:
+    // booking a pickup in another city is allowed, but a rash of remote bookings
+    // from one account is still worth being able to see.
+    if (senderDistanceM != null) {
+      bookingData_1.senderDistanceM = senderDistanceM;
+      bookingData_1.bookedRemotely = senderDistanceM > REMOTE_PICKUP_M;
     }
 
     // Generate booking ID and use it as document ID
@@ -317,20 +567,14 @@ export const createBooking = async (
     const bookingDoc = await bookingRef.get();
     const data = bookingDoc.data()!;
 
-    const booking = {
-      id: bookingDoc.id,
-      userId: data.userId,
-      pickup: data.pickup,
-      drop: data.drop,
-      parcelDetails: data.parcelDetails,
-      status: data.status,
-      paymentStatus: data.paymentStatus,
-      paymentMethod: data.paymentMethod,
-      fare: data.fare,
-      trackingNumber: data.trackingNumber,
-      createdAt: data.createdAt?.toDate() || now,
-      updatedAt: data.updatedAt?.toDate() || now,
-    };
+    const booking = mapBookingDoc(bookingDoc.id, data);
+
+    // Increment coupon usage now that the booking is persisted (fire and forget)
+    if (appliedCouponId) {
+      import("./couponService").then(({ incrementCouponUsage }) => {
+        incrementCouponUsage(appliedCouponId!).catch(() => {});
+      }).catch(() => {});
+    }
 
     // Send notification after booking creation (fire and forget)
     // Skip notification for online payments with PendingPayment status - we'll send a consolidated notification after payment
@@ -350,10 +594,12 @@ export const createBooking = async (
         Picked: { title: "", body: "" },
         Shipped: { title: "", body: "" },
         Delivered: { title: "", body: "" },
+        DeliveryFailed: { title: "", body: "" },
+        ReturnInProgress: { title: "", body: "" },
         Returned: { title: "", body: "" },
         Cancelled: { title: "", body: "" },
       };
-      
+
       const message = statusMessages[bookingStatus];
       if (message && message.title) {
         sendNotificationToUser(userId, {
@@ -377,6 +623,18 @@ export const createBooking = async (
       console.error("Error sending booking creation notification:", notifError);
     }
 
+    // Offer to nearby riders when booking is Created (COD path)
+    if (bookingStatus === "Created") {
+      try {
+        const { offerBookingToNearbyRiders } = await import("./dispatchService");
+        offerBookingToNearbyRiders(booking.id).catch((err: any) => {
+          console.error("[createBooking] Dispatch failed:", err);
+        });
+      } catch (dispatchErr: any) {
+        console.error("[createBooking] Dispatch import failed:", dispatchErr);
+      }
+    }
+
     return booking;
   } catch (error: any) {
     console.error("Error creating booking:", error);
@@ -396,27 +654,7 @@ export const getBookingById = async (bookingId: string): Promise<Booking | null>
     }
 
     const data = bookingDoc.data()!;
-    return {
-      id: bookingDoc.id,
-      userId: data.userId,
-      pickup: data.pickup,
-      drop: data.drop,
-      parcelDetails: data.parcelDetails,
-      status: data.status,
-      paymentStatus: data.paymentStatus,
-      paymentMethod: data.paymentMethod,
-      fare: data.fare,
-      deliveryType: data.deliveryType,
-      deliveryDate: data.deliveryDate?.toDate() || data.deliveryDate,
-      podSignature: data.podSignature,
-      podSignedBy: data.podSignedBy,
-      podSignedAt: data.podSignedAt?.toDate() || data.podSignedAt,
-      trackingNumber: data.trackingNumber,
-      returnReason: data.returnReason,
-      returnedAt: data.returnedAt?.toDate(),
-      createdAt: data.createdAt?.toDate() || new Date(),
-      updatedAt: data.updatedAt?.toDate() || new Date(),
-    };
+    return mapBookingDoc(bookingDoc.id, data);
   } catch (error: any) {
     console.error("Error getting booking:", error);
     throw createError("Failed to get booking", 500);
@@ -504,27 +742,7 @@ export const getUserBookings = async (
     // Map to bookings
     const bookings = docs.map((doc) => {
       const data = doc.data();
-      const booking = {
-        id: doc.id,
-        userId: data.userId,
-        pickup: data.pickup,
-        drop: data.drop,
-        parcelDetails: data.parcelDetails,
-        status: data.status,
-        paymentStatus: data.paymentStatus,
-        paymentMethod: data.paymentMethod,
-        fare: data.fare,
-        deliveryType: data.deliveryType,
-        deliveryDate: data.deliveryDate?.toDate() || data.deliveryDate,
-        podSignature: data.podSignature,
-        podSignedBy: data.podSignedBy,
-        podSignedAt: data.podSignedAt?.toDate() || data.podSignedAt,
-        trackingNumber: data.trackingNumber,
-        returnReason: data.returnReason,
-        returnedAt: data.returnedAt?.toDate(),
-        createdAt: data.createdAt?.toDate() || new Date(),
-        updatedAt: data.updatedAt?.toDate() || new Date(),
-      };
+      const booking = mapBookingDoc(doc.id, data);
 
       // Double-check that booking belongs to this user (security)
       if (booking.userId !== userId) {
@@ -563,6 +781,7 @@ export const getAllBookings = async (
   filters?: {
     status?: BookingStatus;
     paymentStatus?: PaymentStatus;
+    assignmentStatus?: AssignmentStatus;
   },
   options?: {
     limit?: number;
@@ -587,6 +806,10 @@ export const getAllBookings = async (
       query = query.where("paymentStatus", "==", filters.paymentStatus);
     }
 
+    if (filters?.assignmentStatus) {
+      query = query.where("assignmentStatus", "==", filters.assignmentStatus);
+    }
+
     // Order by createdAt descending and limit
     query = query.orderBy("createdAt", "desc").limit(limit + 1); // Fetch one extra to check if there's more
 
@@ -603,30 +826,7 @@ export const getAllBookings = async (
     const docs = hasMore ? snapshot.docs.slice(0, limit) : snapshot.docs;
 
     // Map to bookings
-    const bookings = docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        userId: data.userId,
-        pickup: data.pickup,
-        drop: data.drop,
-        parcelDetails: data.parcelDetails,
-        status: data.status,
-        paymentStatus: data.paymentStatus,
-        paymentMethod: data.paymentMethod,
-        fare: data.fare,
-        deliveryType: data.deliveryType,
-        deliveryDate: data.deliveryDate?.toDate() || data.deliveryDate,
-        podSignature: data.podSignature,
-        podSignedBy: data.podSignedBy,
-        podSignedAt: data.podSignedAt?.toDate() || data.podSignedAt,
-        trackingNumber: data.trackingNumber,
-        returnReason: data.returnReason,
-        returnedAt: data.returnedAt?.toDate(),
-        createdAt: data.createdAt?.toDate() || new Date(),
-        updatedAt: data.updatedAt?.toDate() || new Date(),
-      };
-    });
+    const bookings = docs.map((doc) => mapBookingDoc(doc.id, doc.data()));
 
     const lastDocId = bookings.length > 0 ? bookings[bookings.length - 1].id : undefined;
 
@@ -789,6 +989,16 @@ export const updatePaymentStatus = async (
       }).catch((err: any) => {
         console.error("Failed to send consolidated payment success notification:", err);
       });
+
+      // Dispatch to nearby riders after online payment confirms booking
+      try {
+        const { offerBookingToNearbyRiders } = await import("./dispatchService");
+        offerBookingToNearbyRiders(bookingId).catch((err: any) => {
+          console.error("[updatePaymentStatus] Dispatch failed:", err);
+        });
+      } catch (dispatchErr: any) {
+        console.error("[updatePaymentStatus] Dispatch import failed:", dispatchErr);
+      }
     } else {
       // Send separate notifications for other cases
     if (bookingData.paymentStatus !== paymentStatus) {
@@ -853,25 +1063,7 @@ export const updatePODSignature = async (
     const updatedDoc = await bookingRef.get();
     const data = updatedDoc.data()!;
 
-    return {
-      id: updatedDoc.id,
-      userId: data.userId,
-      pickup: data.pickup,
-      drop: data.drop,
-      parcelDetails: data.parcelDetails,
-      status: data.status,
-      paymentStatus: data.paymentStatus,
-      paymentMethod: data.paymentMethod,
-      fare: data.fare,
-      deliveryType: data.deliveryType,
-      deliveryDate: data.deliveryDate?.toDate() || data.deliveryDate,
-      podSignature: data.podSignature,
-      podSignedBy: data.podSignedBy,
-      podSignedAt: data.podSignedAt?.toDate() || data.podSignedAt,
-      trackingNumber: data.trackingNumber,
-      createdAt: data.createdAt?.toDate() || new Date(),
-      updatedAt: data.updatedAt?.toDate() || new Date(),
-    };
+    return mapBookingDoc(updatedDoc.id, data);
   } catch (error: any) {
     console.error("Error updating POD signature:", error);
     throw createError("Failed to update POD signature", 500);
@@ -923,26 +1115,7 @@ export const getBookingByTrackingNumber = async (
     }
 
     const doc = snapshot.docs[0];
-    const data = doc.data();
-    return {
-      id: doc.id,
-      userId: data.userId,
-      pickup: data.pickup,
-      drop: data.drop,
-      parcelDetails: data.parcelDetails,
-      status: data.status,
-      paymentStatus: data.paymentStatus,
-      paymentMethod: data.paymentMethod,
-      fare: data.fare,
-      deliveryType: data.deliveryType,
-      deliveryDate: data.deliveryDate?.toDate() || data.deliveryDate,
-      podSignature: data.podSignature,
-      podSignedBy: data.podSignedBy,
-      podSignedAt: data.podSignedAt?.toDate() || data.podSignedAt,
-      trackingNumber: data.trackingNumber,
-      createdAt: data.createdAt?.toDate() || new Date(),
-      updatedAt: data.updatedAt?.toDate() || new Date(),
-    };
+    return mapBookingDoc(doc.id, doc.data());
   } catch (error: any) {
     console.error("Error getting booking by tracking number:", error);
     throw createError("Failed to get booking by tracking number", 500);
@@ -976,22 +1149,7 @@ export const searchBookings = async (
     const snapshot = await query.get();
 
     // Map to bookings first
-    const allBookings = snapshot.docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        userId: data.userId,
-        pickup: data.pickup,
-        drop: data.drop,
-        parcelDetails: data.parcelDetails,
-        status: data.status,
-        paymentStatus: data.paymentStatus,
-        fare: data.fare,
-        trackingNumber: data.trackingNumber,
-        createdAt: data.createdAt?.toDate() || new Date(),
-        updatedAt: data.updatedAt?.toDate() || new Date(),
-      };
-    });
+    const allBookings = snapshot.docs.map((doc) => mapBookingDoc(doc.id, doc.data()));
 
     // Filter in memory by search query (Firestore doesn't support full-text search)
     const searchLower = searchQuery.toLowerCase();
@@ -1014,6 +1172,10 @@ export const searchBookings = async (
         }
         // Search in pickup name
         if (booking.pickup.name?.toLowerCase().includes(searchLower)) {
+          return true;
+        }
+        // Search in rider name
+        if (booking.riderName?.toLowerCase().includes(searchLower)) {
           return true;
         }
         // Search in drop name
@@ -1044,22 +1206,7 @@ export const getBookingStatistics = async (): Promise<{
     // Get all bookings (no orderBy to avoid index requirement)
     const snapshot = await db.collection("bookings").get();
 
-    const bookings = snapshot.docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        userId: data.userId,
-        pickup: data.pickup,
-        drop: data.drop,
-        parcelDetails: data.parcelDetails,
-        status: data.status,
-        paymentStatus: data.paymentStatus,
-        fare: data.fare,
-        trackingNumber: data.trackingNumber,
-        createdAt: data.createdAt?.toDate() || new Date(),
-        updatedAt: data.updatedAt?.toDate() || new Date(),
-      };
-    });
+    const bookings = snapshot.docs.map((doc) => mapBookingDoc(doc.id, doc.data()));
 
     // Calculate statistics
     const byStatus: Record<BookingStatus, number> = {
@@ -1068,6 +1215,8 @@ export const getBookingStatistics = async (): Promise<{
       Picked: 0,
       Shipped: 0,
       Delivered: 0,
+      DeliveryFailed: 0,
+      ReturnInProgress: 0,
       Returned: 0,
       Cancelled: 0,
     };
@@ -1099,5 +1248,667 @@ export const getBookingStatistics = async (): Promise<{
     console.error("Error getting booking statistics:", error);
     throw createError("Failed to get booking statistics", 500);
   }
+};
+
+const RIDER_STATUS_FLOW: BookingStatus[] = ["Created", "Picked", "Shipped", "Delivered"];
+
+export type RiderTripAction =
+  | "arrived_pickup"
+  | "verify_pickup_otp"
+  | "started"
+  | "reached_drop"
+  | "verify_drop_otp";
+
+/**
+ * Fine-grained rider trip: Arrived → OTP → Started → Reached → OTP → (then Delivered via status)
+ */
+/** Rider must be within this many metres of pickup to mark Arrived without an OTP. */
+export const ARRIVAL_RADIUS_M = 100;
+
+/**
+ * Distance past which a booking is flagged `bookedRemotely` for ops review.
+ *
+ * NOT a limit — nothing rejects a booking on this. Customers legitimately book
+ * pickups in another city, so the old hard check was removed. Keep in sync with
+ * PICKUP_RADIUS_M in the customer app's services/bookingGuards.ts, which uses it
+ * to decide whether to ask "is this the right pickup?" before continuing.
+ */
+export const REMOTE_PICKUP_M = 200;
+
+/** @deprecated Old name from when this was enforced. Use REMOTE_PICKUP_M. */
+export const PICKUP_RADIUS_M = REMOTE_PICKUP_M;
+
+/**
+ * Decide whether this arrival counts as on-site or remote.
+ *
+ * Prefers the location the rider's own heartbeat already pushed to the server over
+ * coordinates supplied in this request, since the request body is the easier of the
+ * two to hand-edit. Falls back to the request body when the heartbeat is stale or
+ * missing (rider offline, permission denied), and treats a completely unknown
+ * position as remote so the OTP is required rather than waived.
+ */
+const evaluateArrivalProximity = async (
+  booking: Booking,
+  riderId: string,
+  riderCoords?: { lat: number; lon: number }
+): Promise<{ distanceM: number | null; remote: boolean }> => {
+  const pickupLat = booking.pickup?.lat;
+  const pickupLon = booking.pickup?.lon;
+
+  // Legacy bookings were created without pinned coordinates; there is nothing to
+  // measure against, so fall back to the old trusted-rider behaviour.
+  if (typeof pickupLat !== "number" || typeof pickupLon !== "number") {
+    return { distanceM: null, remote: false };
+  }
+
+  const { calculateDistance } = await import("./distanceService");
+  const { getRiderById } = await import("./riderService");
+
+  let source: { lat: number; lon: number } | null = null;
+
+  const rider = await getRiderById(riderId).catch(() => null);
+  const beat = rider?.lastLocation;
+  if (beat && typeof beat.lat === "number" && typeof beat.lon === "number") {
+    const ageMs = Date.now() - new Date(beat.updatedAt).getTime();
+    if (Number.isFinite(ageMs) && ageMs <= 120000) {
+      source = { lat: beat.lat, lon: beat.lon };
+    }
+  }
+
+  if (!source && riderCoords &&
+      typeof riderCoords.lat === "number" && typeof riderCoords.lon === "number") {
+    source = riderCoords;
+  }
+
+  if (!source) return { distanceM: null, remote: true };
+
+  const distanceM =
+    calculateDistance(
+      { lat: source.lat, lon: source.lon },
+      { lat: pickupLat, lon: pickupLon }
+    ) * 1000;
+
+  return { distanceM, remote: distanceM > ARRIVAL_RADIUS_M };
+};
+
+export const advanceRiderTrip = async (
+  bookingId: string,
+  riderId: string,
+  action: RiderTripAction,
+  otp?: string,
+  riderCoords?: { lat: number; lon: number }
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) {
+    throw createError("You are not assigned to this booking", 403);
+  }
+  if (["Delivered", "Cancelled", "Returned"].includes(booking.status)) {
+    throw createError("Booking is already closed", 400);
+  }
+
+  const phase = booking.riderPhase || "assigned";
+  const ref = db.collection("bookings").doc(bookingId);
+
+  if (action === "arrived_pickup") {
+    if (booking.status !== "Created") throw createError("Already left pickup stage", 400);
+    if (phase === "arrived_pickup" || phase === "pickup_verified") {
+      throw createError("Already marked arrived at pickup", 400);
+    }
+
+    // Waiting charges start the moment Arrived is set, so a rider marking it from
+    // across town bills the customer for time they were never waiting. Inside the
+    // radius we trust the GPS fix; outside it, only the customer's OTP proves the
+    // rider is genuinely there. Distance is measured server-side — a client-sent
+    // distance would just be the thing we are trying to guard against.
+    const { distanceM, remote } = await evaluateArrivalProximity(
+      booking,
+      riderId,
+      riderCoords
+    );
+
+    if (remote) {
+      const expected = booking.pickupOtp;
+      if (!otp || !expected || otp.trim() !== expected) {
+        throw createError(
+          `You are ${Math.round(distanceM!)}m from the pickup point. Ask the customer for the Pickup OTP to mark Arrived from here.`,
+          428
+        );
+      }
+    }
+
+    await ref.update({
+      riderPhase: "arrived_pickup",
+      arrivedPickupAt: admin.firestore.FieldValue.serverTimestamp(),
+      arrivedDistanceM: distanceM != null ? Math.round(distanceM) : null,
+      arrivedViaOtp: remote,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "arrived_pickup",
+        note: remote
+          ? `Rider marked arrived from ${Math.round(distanceM!)}m away (OTP verified)`
+          : "Rider arrived at pickup",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+    // Notify customer
+    try {
+      const { sendNotificationToUser } = await import("./notificationService");
+      sendNotificationToUser(booking.userId, {
+        title: "Rider is at your location",
+        body: `${booking.riderName || "Your rider"} has arrived at the pickup. Share your Pickup OTP.`,
+        data: { type: "rider_arrived_pickup", bookingId },
+      }).catch(() => {});
+    } catch {}
+  } else if (action === "verify_pickup_otp") {
+    if (phase !== "arrived_pickup") throw createError("Mark Arrived at pickup before entering OTP", 400);
+    const expected = booking.pickupOtp;
+    if (!expected || !otp || otp.trim() !== expected) {
+      // 422, not 401: this is a wrong OTP, not a bad session. A 401 here makes the
+      // app's interceptor treat a mistyped OTP as an expired token, refresh, silently
+      // retry a non-idempotent call, then log the rider out mid-delivery.
+      throw createError("Invalid pickup OTP", 422);
+    }
+    await ref.update({
+      pickupOtpVerified: true,
+      riderPhase: "pickup_verified",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "pickup_otp_verified",
+        note: "Pickup OTP verified",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+    await updateBookingStatus(bookingId, "Picked");
+  } else if (action === "started") {
+    if (phase !== "pickup_verified" && booking.status !== "Picked") {
+      throw createError("Verify pickup OTP before starting delivery", 400);
+    }
+    if (booking.status === "Picked") await updateBookingStatus(bookingId, "Shipped");
+    await ref.update({
+      riderPhase: "started",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "started",
+        note: "Trip started towards drop",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+  } else if (action === "reached_drop") {
+    if (phase !== "started" && booking.status !== "Shipped") {
+      throw createError("Start delivery before marking reached", 400);
+    }
+    await ref.update({
+      riderPhase: "reached_drop",
+      arrivedDropAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "reached_drop",
+        note: "Rider reached drop location",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+    // Send Drop OTP via SMS to RECIPIENT (drop.phone)
+    try {
+      const { sendDropOtpSms } = await import("./smsService");
+      const recipientPhone = booking.drop?.phone;
+      if (recipientPhone && booking.dropOtp) {
+        await sendDropOtpSms(
+          recipientPhone,
+          booking.dropOtp,
+          booking.pickup?.name || "sender",
+          booking.trackingNumber || bookingId
+        );
+      }
+    } catch (e: any) {
+      console.error("[advanceRiderTrip] Drop OTP SMS failed:", e.message);
+    }
+    // Also notify customer (sender) so they can relay OTP to recipient
+    try {
+      const { sendNotificationToUser } = await import("./notificationService");
+      sendNotificationToUser(booking.userId, {
+        title: "Rider reached delivery location",
+        body: `${booking.riderName || "Your rider"} is at the drop location. Delivery OTP: ${booking.dropOtp}`,
+        data: { type: "rider_arrived_drop", bookingId, dropOtp: booking.dropOtp },
+      }).catch(() => {});
+    } catch {}
+  } else if (action === "verify_drop_otp") {
+    if (phase !== "reached_drop") throw createError("Mark Reached at drop before entering OTP", 400);
+    const expected = booking.dropOtp;
+    const attempts = (booking.dropOtpAttempts || 0) + 1;
+    if (attempts > 5) throw createError("Drop OTP locked — too many failed attempts. Contact support.", 423);
+    if (!expected || !otp || otp.trim() !== expected) {
+      await ref.update({ dropOtpAttempts: attempts, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      // 422 for the same reason as the pickup OTP above. Critical here: a 401 made
+      // the client retry automatically, burning two of the five attempts per try.
+      throw createError(`Invalid drop OTP (${attempts}/5 attempts)`, 422);
+    }
+    await ref.update({
+      dropOtpVerified: true,
+      dropOtpAttempts: attempts,
+      riderPhase: "drop_verified",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "drop_otp_verified",
+        note: "Drop OTP verified",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+  } else {
+    throw createError("Unknown trip action", 400);
+  }
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/**
+ * Rider advances status one step on their assigned booking
+ */
+export const updateBookingStatusByRider = async (
+  bookingId: string,
+  riderId: string,
+  status: BookingStatus
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) {
+    throw createError("You are not assigned to this booking", 403);
+  }
+
+  const allowed = ["Picked", "Shipped", "Delivered"] as BookingStatus[];
+  if (!allowed.includes(status)) {
+    throw createError("Riders can only set Picked, Shipped, or Delivered", 400);
+  }
+
+  // Prefer fine-grained trip for Picked/Shipped; Delivered still uses this path
+  if (status === "Picked" || status === "Shipped") {
+    throw createError(
+      "Use trip steps: Arrived → Pickup OTP → Started → Reached → Drop OTP",
+      400
+    );
+  }
+
+  const currentIdx = RIDER_STATUS_FLOW.indexOf(booking.status);
+  const nextIdx = RIDER_STATUS_FLOW.indexOf(status);
+  if (currentIdx < 0 || nextIdx !== currentIdx + 1) {
+    // Allow Delivered from Shipped when drop OTP verified
+    if (!(status === "Delivered" && booking.status === "Shipped")) {
+      throw createError(
+        `Invalid status transition from ${booking.status} to ${status}. Advance one step at a time.`,
+        400
+      );
+    }
+  }
+
+  if (status === "Delivered") {
+    if (booking.riderPhase !== "drop_verified" && !booking.dropOtpVerified) {
+      throw createError("Verify drop OTP before marking Delivered", 400);
+    }
+    if (!booking.podSignature || !booking.podSignedBy) {
+      throw createError("POD signature and recipient name are required before marking Delivered", 400);
+    }
+    if (booking.paymentMethod === "cod" && booking.paymentStatus !== "paid" && !booking.codCollected) {
+      throw createError("Mark COD cash collected before delivering", 400);
+    }
+  }
+
+  await updateBookingStatus(bookingId, status);
+
+  if (status === "Delivered") {
+    await db.collection("bookings").doc(bookingId).update({
+      assignmentStatus: "completed",
+      riderPhase: "delivered",
+      deliveredAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      timeline: admin.firestore.FieldValue.arrayUnion({
+        status: "Delivered",
+        note: "Parcel delivered successfully",
+        actorId: riderId,
+        actorRole: "rider",
+        timestamp: new Date().toISOString(),
+      }),
+    });
+    // Settle the rider's books for this trip.
+    if (booking.fare) {
+      try {
+        const { creditTripEarning, debitCodCollected } = await import("./earningsService");
+        const { getPricingSettings } = await import("./pricingService");
+
+        await creditTripEarning(riderId, bookingId, booking.fare);
+
+        // On COD the rider is walking away with the customer's cash, so the full
+        // amount is booked against them until they deposit it. Skipping this is
+        // what previously let them keep the cash and the earning both.
+        const tookCash =
+          booking.paymentMethod === "cod" && booking.paymentStatus !== "paid";
+        if (tookCash) {
+          await debitCodCollected(riderId, bookingId, booking.fare);
+        }
+
+        const pricing = await getPricingSettings();
+        const riderShare = Math.round(
+          booking.fare * (1 - (pricing.platformCommissionPct ?? 20) / 100)
+        );
+
+        const { sendNotificationToUser } = await import("./notificationService");
+        sendNotificationToUser(riderId, {
+          title: "₹ Earnings Credited",
+          body: tookCash
+            ? `₹${riderShare} earned on ${booking.trackingNumber}. ₹${booking.fare} cash collected is due for deposit.`
+            : `₹${riderShare} credited to your wallet for delivery ${booking.trackingNumber}.`,
+          data: { type: "earning_credited", bookingId, amount: riderShare },
+        }).catch(() => {});
+      } catch (e: any) {
+        console.error("[Delivered] earnings settlement failed:", e.message);
+      }
+    }
+  }
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/**
+ * Rider marks COD collected; sets paymentStatus to paid
+ */
+export const markCodCollectedByRider = async (
+  bookingId: string,
+  riderId: string
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) {
+    throw createError("You are not assigned to this booking", 403);
+  }
+  if (booking.paymentMethod !== "cod") {
+    throw createError("This booking is not COD", 400);
+  }
+  if (["Cancelled", "Returned"].includes(booking.status)) {
+    throw createError("Cannot collect COD on a closed booking", 400);
+  }
+
+  await db.collection("bookings").doc(bookingId).update({
+    codCollected: true,
+    codCollectedAt: admin.firestore.FieldValue.serverTimestamp(),
+    codCollectedBy: riderId,
+    codSettlementStatus: "pending",
+    paymentStatus: "paid",
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/** Resend Pickup OTP SMS to sender */
+export const resendPickupOtp = async (
+  bookingId: string,
+  requestedBy: "customer" | "admin"
+): Promise<void> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (!booking.pickupOtp) throw createError("No pickup OTP on this booking", 400);
+  const resendCount = booking.pickupOtpResendCount || 0;
+  if (resendCount >= 3) throw createError("OTP resend limit reached (max 3). Contact support.", 429);
+
+  // Re-pushed, never texted. Dispatch stopped sending the pickup OTP by SMS, but
+  // this path kept doing it — so "resend" quietly put the code back on an
+  // unencrypted channel, which is exactly what that change set out to stop.
+  const { sendNotificationToUser } = await import("./notificationService");
+  await sendNotificationToUser(booking.userId, {
+    title: "Pickup OTP",
+    body: `Share ${booking.pickupOtp} with your rider to hand over the parcel.`,
+    data: {
+      type: "pickup_otp",
+      bookingId,
+      pickupOtp: booking.pickupOtp,
+    },
+  });
+  await db.collection("bookings").doc(bookingId).update({
+    pickupOtpResendCount: admin.firestore.FieldValue.increment(1),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+};
+
+/** Resend Drop OTP SMS to recipient */
+export const resendDropOtp = async (
+  bookingId: string,
+  requestedBy: "customer" | "rider" | "admin"
+): Promise<void> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (!booking.dropOtp) throw createError("No drop OTP on this booking", 400);
+  const resendCount = booking.dropOtpResendCount || 0;
+  if (resendCount >= 3) throw createError("OTP resend limit reached (max 3). Contact support.", 429);
+
+  const { sendDropOtpSms } = await import("./smsService");
+  await sendDropOtpSms(
+    booking.drop.phone,
+    booking.dropOtp,
+    booking.pickup?.name || "sender",
+    booking.trackingNumber || bookingId
+  );
+  await db.collection("bookings").doc(bookingId).update({
+    dropOtpResendCount: admin.firestore.FieldValue.increment(1),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+};
+
+/** Admin overrides OTP verification (fallback) */
+export const adminOverrideOtp = async (
+  bookingId: string,
+  otpType: "pickup" | "drop",
+  adminId: string
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+
+  const update: any = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+  const timelineEntry = {
+    status: `${otpType}_otp_admin_override`,
+    note: `${otpType} OTP manually verified by admin`,
+    actorId: adminId,
+    actorRole: "admin",
+    timestamp: new Date().toISOString(),
+  };
+
+  if (otpType === "pickup") {
+    update.pickupOtpVerified = true;
+    update.riderPhase = "pickup_verified";
+    update.timeline = admin.firestore.FieldValue.arrayUnion(timelineEntry);
+    await db.collection("bookings").doc(bookingId).update(update);
+    await updateBookingStatus(bookingId, "Picked");
+  } else {
+    update.dropOtpVerified = true;
+    update.riderPhase = "drop_verified";
+    update.timeline = admin.firestore.FieldValue.arrayUnion(timelineEntry);
+    await db.collection("bookings").doc(bookingId).update(update);
+  }
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/** Rider marks delivery failed (cannot deliver) */
+export const markDeliveryFailed = async (
+  bookingId: string,
+  riderId: string,
+  reason: string
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) throw createError("Not assigned", 403);
+  if (!["Shipped", "Picked"].includes(booking.status)) {
+    throw createError("Booking is not in a deliverable state", 400);
+  }
+
+  const attempts = (booking.deliveryAttempts || 0) + 1;
+  const update: any = {
+    deliveryAttempts: attempts,
+    lastFailedAttemptAt: admin.firestore.FieldValue.serverTimestamp(),
+    failedDeliveryReason: reason,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    timeline: admin.firestore.FieldValue.arrayUnion({
+      status: "DeliveryFailed",
+      note: `Attempt ${attempts} failed: ${reason}`,
+      actorId: riderId,
+      actorRole: "rider",
+      timestamp: new Date().toISOString(),
+    }),
+  };
+
+  if (attempts >= 2) {
+    // After 2 failed attempts — initiate return
+    update.status = "ReturnInProgress" as BookingStatus;
+    update.returnInitiatedAt = admin.firestore.FieldValue.serverTimestamp();
+    update.assignmentStatus = "assigned"; // rider still on the job for return
+    update.timeline = admin.firestore.FieldValue.arrayUnion({
+      status: "ReturnInProgress",
+      note: "Maximum delivery attempts reached — returning to sender",
+      actorId: riderId,
+      actorRole: "rider",
+      timestamp: new Date().toISOString(),
+    });
+  } else {
+    update.status = "DeliveryFailed" as BookingStatus;
+  }
+
+  await db.collection("bookings").doc(bookingId).update(update);
+
+  // Notify customer
+  try {
+    const { sendNotificationToUser } = await import("./notificationService");
+    sendNotificationToUser(booking.userId, {
+      title: attempts >= 2 ? "Returning parcel to you" : "Delivery attempt failed",
+      body:
+        attempts >= 2
+          ? `We couldn't deliver your parcel ${booking.trackingNumber} after ${attempts} attempts. It is being returned to the pickup address.`
+          : `Delivery attempt failed for ${booking.trackingNumber}. Reason: ${reason}. We'll try again.`,
+      data: { type: attempts >= 2 ? "return_initiated" : "delivery_failed", bookingId, attempts },
+    }).catch(() => {});
+  } catch {}
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/** Mark parcel returned to sender */
+export const markReturned = async (
+  bookingId: string,
+  riderId: string
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) throw createError("Not assigned", 403);
+  if (booking.status !== "ReturnInProgress") {
+    throw createError("Not in return state", 400);
+  }
+
+  await db.collection("bookings").doc(bookingId).update({
+    status: "Returned" as BookingStatus,
+    returnedAt: admin.firestore.FieldValue.serverTimestamp(),
+    assignmentStatus: "completed",
+    riderPhase: "delivered",
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    timeline: admin.firestore.FieldValue.arrayUnion({
+      status: "Returned",
+      note: "Parcel returned to sender",
+      actorId: riderId,
+      actorRole: "rider",
+      timestamp: new Date().toISOString(),
+    }),
+  });
+
+  // Partial earnings for return trip — rate set by admin (default 50%)
+  if (booking.fare) {
+    try {
+      const { creditTripEarning } = await import("./earningsService");
+      const { getPricingSettings } = await import("./pricingService");
+      const pricing = await getPricingSettings();
+      const returnPct = (pricing.returnTripRiderPct ?? 50) / 100;
+      await creditTripEarning(riderId, bookingId, Math.round(booking.fare * returnPct));
+    } catch {}
+  }
+
+  try {
+    const { sendNotificationToUser } = await import("./notificationService");
+    sendNotificationToUser(booking.userId, {
+      title: "Parcel returned",
+      body: `Your parcel ${booking.trackingNumber} has been returned to the pickup address.`,
+      data: { type: "parcel_returned", bookingId },
+    }).catch(() => {});
+  } catch {}
+
+  const updated = await getBookingById(bookingId);
+  if (!updated) throw createError("Booking not found", 404);
+  return updated;
+};
+
+/**
+ * Rider or admin updates POD
+ */
+export const updatePODByRider = async (
+  bookingId: string,
+  riderId: string,
+  podSignature: string,
+  podSignedBy: string
+): Promise<Booking> => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+  if (booking.riderId !== riderId) {
+    throw createError("You are not assigned to this booking", 403);
+  }
+  return updatePODSignature(bookingId, podSignature, podSignedBy);
+};
+
+/**
+ * Tracking payload for customer / admin (rider location + assignment)
+ */
+export const getBookingTracking = async (bookingId: string) => {
+  const booking = await getBookingById(bookingId);
+  if (!booking) throw createError("Booking not found", 404);
+
+  let riderLocation: { lat: number; lon: number; updatedAt: Date } | null = null;
+  if (booking.riderId) {
+    const { getRiderById } = await import("./riderService");
+    const rider = await getRiderById(booking.riderId);
+    if (rider?.lastLocation) {
+      riderLocation = rider.lastLocation;
+    }
+  }
+
+  return {
+    bookingId: booking.id,
+    trackingNumber: booking.trackingNumber,
+    status: booking.status,
+    assignmentStatus: booking.assignmentStatus,
+    rider: booking.riderId
+      ? {
+          id: booking.riderId,
+          name: booking.riderName,
+          // Withheld once the job is over — see stripRiderContact.
+          phone: isJobOver(booking.status) ? undefined : booking.riderPhone,
+          location: riderLocation,
+        }
+      : null,
+    pickup: booking.pickup,
+    drop: booking.drop,
+  };
 };
 

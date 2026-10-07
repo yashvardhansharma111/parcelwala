@@ -99,6 +99,8 @@ export const useBooking = () => {
     couponCode?: string;
     deliveryType?: "sameDay" | "later";
     deliveryDate?: string;
+    senderLocation?: { lat: number; lon: number; accuracyM?: number };
+    serviceType?: "hyperlocal" | "intercity";
   }) => {
     try {
       if (!user) throw new Error("User not authenticated");
@@ -110,6 +112,8 @@ export const useBooking = () => {
         couponCode?: string;
         deliveryType?: "sameDay" | "later";
         deliveryDate?: string;
+        senderLocation?: { lat: number; lon: number; accuracyM?: number };
+    serviceType?: "hyperlocal" | "intercity";
       } = {
         pickup: data.pickup,
         drop: data.drop,
@@ -119,6 +123,8 @@ export const useBooking = () => {
         couponCode: data.couponCode,
         deliveryType: data.deliveryType,
         deliveryDate: data.deliveryDate,
+        senderLocation: data.senderLocation,
+        serviceType: data.serviceType,
       };
 
       const booking = await bookingService.createBooking(bookingData);

@@ -3,35 +3,37 @@
  * Load backend URL from environment variables
  */
 
-import { Platform } from "react-native";
-
 /**
- * Get the correct base URL based on platform
- * - Priority 1: EXPO_PUBLIC_API_BASE_URL env variable (supports ngrok, IP, etc.)
- * - Android Emulator: Use 10.0.2.2 (maps to host machine's localhost)
- * - iOS Simulator: Use localhost
- * - Physical Devices: Use actual IP address or env variable
+ * Resolve the API base URL.
+ * - EXPO_PUBLIC_API_BASE_URL when set (.env locally, eas.json at build time)
+ * - Otherwise production, so a bundle published without it still works
  */
+const PRODUCTION_API = "https://parcelwalah.in";
+
+/** ngrok tunnels, localhost and LAN IPs — only ever valid on a dev machine. */
+const isDevOnlyUrl = (url: string): boolean =>
+  /ngrok|localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.|^https?:\/\/172\.(1[6-9]|2\d|3[01])\./i.test(
+    url
+  );
+
 const getBaseUrl = (): string => {
-  const envUrl = process.env.EXPO_PUBLIC_API_BASE_URL;
+  const envUrl = process.env.EXPO_PUBLIC_API_BASE_URL?.trim().replace(/\/+$/, "");
 
-  // If explicitly set in env (ngrok, IP, etc.), use it
   if (envUrl) {
-    // Remove trailing slash if present
-    return envUrl.trim().replace(/\/+$/, "");
+    // Metro inlines EXPO_PUBLIC_* from .env at bundle time, so a developer's
+    // ngrok URL silently ships in any release bundle built or published from
+    // their machine. That has shipped a dead tunnel to production twice; this
+    // refuses to honour a dev-only address outside a dev build.
+    if (!__DEV__ && isDevOnlyUrl(envUrl)) {
+      console.warn(
+        `[apiConfig] Ignoring dev-only API URL "${envUrl}" in a release bundle; using ${PRODUCTION_API}`
+      );
+      return PRODUCTION_API;
+    }
+    return envUrl;
   }
 
-  // Default based on platform (only if env not set)
-  if (Platform.OS === "android") {
-    // Android emulator uses 10.0.2.2 to access host machine's localhost
-    return "http://10.0.2.2:8080";
-  } else if (Platform.OS === "ios") {
-    // iOS simulator can use localhost
-    return "http://localhost:8080";
-  }
-
-  // Fallback
-  return "http://localhost:8080";
+  return PRODUCTION_API;
 };
 
 export const apiConfig = {

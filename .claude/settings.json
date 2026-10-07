@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s -X POST https://parcelwalah.in/auth/send-otp -H \"Content-Type: application/json\" -d \"{\\\\\"phoneNumber\\\\\":\\\\\"+918462044151\\\\\"}\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/auth/send-otp -H \"Content-Type: application/json\" -d \"{\\\\\"phoneNumber\\\\\":\\\\\"+918462044151\\\\\"}\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/auth/verify-otp -H \"Content-Type: application/json\" -d \"{\\\\\"phoneNumber\\\\\":\\\\\"+918462044151\\\\\",\\\\\"otp\\\\\":\\\\\"111111\\\\\"}\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/admin/test/dispatch-to-rider -H \"Content-Type: application/json\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiJXMTg5M3kxbmVEMndRVGhOMUNHaSIsInBob25lTnVtYmVyIjoiKzkxODQ2MjA0NDE1MSIsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc4Nzc2NDg2OSwiZXhwIjoxNzg3NzY1NzY5fQ.y7Pyyyb2qPRjBjgGrGl0jeVW84jID0JEUrl5lM-hXJc\" -d \"{\\\\\"pickupLat\\\\\":23.17096505,\\\\\"pickupLon\\\\\":75.78233765,\\\\\"pickupCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"dropCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"fare\\\\\":180,\\\\\"paymentMethod\\\\\":\\\\\"cod\\\\\"}\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/auth/send-otp -H \"Content-Type: application/json\" -d \"{\\\\\"phoneNumber\\\\\":\\\\\"+919876543210\\\\\"}\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/auth/verify-otp -H \"Content-Type: application/json\" -d \"{\\\\\"phoneNumber\\\\\":\\\\\"+919876543210\\\\\",\\\\\"otp\\\\\":\\\\\"222222\\\\\"}\")",
+      "Bash(curl -s https://ed06-49-43-0-206.ngrok-free.app/rider/me -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiJobnB0VXBzUFA1alpGalJncEtFdCIsInBob25lTnVtYmVyIjoiKzkxOTg3NjU0MzIxMCIsInJvbGUiOiJyaWRlciIsImlhdCI6MTc4Nzc2NTAwMiwiZXhwIjoxNzg3NzY1OTAyfQ.ou4nayTYDjQ0BHNxF4SMWMNizJRxLm_LsHSNanI16BY\")",
+      "Bash(curl -s https://ed06-49-43-0-206.ngrok-free.app/admin/riders/hnptUpsPP5jZFjRgpKEt -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiJXMTg5M3kxbmVEMndRVGhOMUNHaSIsInBob25lTnVtYmVyIjoiKzkxODQ2MjA0NDE1MSIsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc4Nzc2NDg2OSwiZXhwIjoxNzg3NzY1NzY5fQ.y7Pyyyb2qPRjBjgGrGl0jeVW84jID0JEUrl5lM-hXJc\")",
+      "Bash(python -c \"import sys,json; p=json.load\\(sys.stdin\\)['dependencies']; [print\\(k,v\\) for k,v in p.items\\(\\) if 'firebase' in k.lower\\(\\) or 'firestore' in k.lower\\(\\)]\")",
+      "Bash(python -c \"import json; p=json.load\\(open\\('d:/parcel-booking/parcelwalla-rider/package.json'\\)\\)['dependencies']; [print\\(k,v\\) for k,v in p.items\\(\\) if 'firebase' in k.lower\\(\\) or 'zustand' in k.lower\\(\\)]\")",
+      "Bash(python -c \"import sys,json; print\\(json.load\\(sys.stdin\\)['data']['accessToken']\\)\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/admin/test/dispatch-to-rider -H \"Content-Type: application/json\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiJXMTg5M3kxbmVEMndRVGhOMUNHaSIsInBob25lTnVtYmVyIjoiKzkxODQ2MjA0NDE1MSIsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc4Nzc2NTIzNSwiZXhwIjoxNzg3NzY2MTM1fQ.tPzU3ytQnbm1xOpdUQrP9FY-XUyWdP09ctU9Y9JWEe8\" -d \"{\\\\\"pickupLat\\\\\":23.17096505,\\\\\"pickupLon\\\\\":75.78233765,\\\\\"pickupCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"dropCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"fare\\\\\":180,\\\\\"paymentMethod\\\\\":\\\\\"cod\\\\\"}\")",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import shutil; shutil.copy\\('d:/parcel-booking/parcelwalla-rider/google-services.json', 'd:/parcel-booking/parcelwalla-rider/android/app/google-services.json'\\); print\\('Copied'\\)\")",
+      "Bash(curl -s -X POST https://ed06-49-43-0-206.ngrok-free.app/admin/test/dispatch-to-rider -H \"Content-Type: application/json\" -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiJXMTg5M3kxbmVEMndRVGhOMUNHaSIsInBob25lTnVtYmVyIjoiKzkxODQ2MjA0NDE1MSIsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc4Nzc2NzEyNiwiZXhwIjoxNzg3NzY4MDI2fQ.qwIiC6tlTUo4cYKTbXC6VYiMqKD75vSQo8E6_HP-xfE\" -d \"{\\\\\"pickupLat\\\\\":23.17096505,\\\\\"pickupLon\\\\\":75.78233765,\\\\\"pickupCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"dropCity\\\\\":\\\\\"Ujjain\\\\\",\\\\\"fare\\\\\":220,\\\\\"paymentMethod\\\\\":\\\\\"cod\\\\\"}\")"
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+# Exclude everything except parcelbooking/ source for customer APK builds
+# (Rider builds run from parcelwalla-rider/ which has its own .easignore)
+
+# Other monorepo packages - not needed by EAS
+admin
+backend
+website
+
+# Rider app - not needed when building customer app
+parcelwalla-rider
+
+# Native build artifacts in customer app
+parcelbooking/android
+parcelbooking/ios
+parcelbooking/node_modules
+parcelbooking/.expo
+
+# Native build artifacts in rider app (redundant but safe)
+parcelwalla-rider/android
+parcelwalla-rider/ios
+parcelwalla-rider/node_modules
+parcelwalla-rider/.expo

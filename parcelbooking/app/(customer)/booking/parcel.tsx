@@ -1,5 +1,5 @@
 /**
- * Step 3 of 3: Parcel Details + Fare + Coupon + Payment Method + Submit
+ * Step 2–4 of 4: Parcel Details + Fare Estimate + Confirm Booking
  */
 
 import React, { useEffect, useState } from "react";
@@ -62,8 +62,10 @@ export default function ParcelPaymentScreen() {
   const paymentMethod = useBookingDraftStore((s) => s.paymentMethod);
   const setPaymentMethod = useBookingDraftStore((s) => s.setPaymentMethod);
   const resetDraft = useBookingDraftStore((s) => s.resetDraft);
+  const senderLocation = useBookingDraftStore((s) => s.senderLocation);
 
   const [fare, setFare] = useState<FareResult | null>(null);
+
   const [loadingFare, setLoadingFare] = useState(false);
   const [weightError, setWeightError] = useState<string | null>(null);
   const [couponValidating, setCouponValidating] = useState(false);
@@ -233,10 +235,16 @@ export default function ParcelPaymentScreen() {
           fare: finalFare,
           paymentMethod,
           couponCode: fare.couponApplied?.code || undefined,
+          senderLocation: senderLocation || undefined,
+          serviceType: "intercity",
         });
         resetDraft();
+        // Intercity goes straight to tracking. There is no rider to match here —
+        // these are dispatched and progressed from the admin panel — so the
+        // "Finding a captain…" screen would spin against something that never
+        // happens. Hyperlocal still uses it, where matching is real.
         router.replace({
-          pathname: "/(customer)/booking/waiting",
+          pathname: "/(customer)/booking/track",
           params: { id: booking.id },
         } as any);
       } else {
@@ -249,6 +257,8 @@ export default function ParcelPaymentScreen() {
               parcelDetails,
               fare: finalFare,
               couponCode: fare.couponApplied?.code || undefined,
+              senderLocation: senderLocation || undefined,
+              serviceType: "intercity",
             }),
           },
         });
@@ -260,8 +270,8 @@ export default function ParcelPaymentScreen() {
 
   return (
     <View style={styles.container}>
-      <Header title="Parcel & Payment (3/3)" showBack />
-      <StepIndicator current={3} total={3} />
+      <Header title="Parcel Details (2/4)" showBack />
+      <StepIndicator current={2} total={4} />
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
         style={styles.keyboardView}
