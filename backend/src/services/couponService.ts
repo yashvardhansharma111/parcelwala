@@ -20,6 +20,12 @@ export interface Coupon {
   validUntil: Date;
   isActive: boolean;
   firstOrderOnly?: boolean;
+  /**
+   * Usable only while the customer has fewer than this many completed orders.
+   * 1 == first order only. Generalises firstOrderOnly so "first 5 orders"
+   * campaigns don't need a new flag each time.
+   */
+  eligibleUntilOrders?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -37,6 +43,7 @@ export const createCoupon = async (couponData: {
   validFrom: Date;
   validUntil: Date;
   firstOrderOnly?: boolean;
+  eligibleUntilOrders?: number;
 }): Promise<Coupon> => {
   try {
     // Validate code format (uppercase, alphanumeric)
@@ -98,8 +105,13 @@ export const createCoupon = async (couponData: {
     if (couponData.maxUsage !== undefined && couponData.maxUsage !== null) {
       firestoreData.maxUsage = couponData.maxUsage;
     }
-    if (couponData.firstOrderOnly) {
-      firestoreData.firstOrderOnly = true;
+    // firstOrderOnly is kept in step so existing coupons (and any code still
+    // reading the boolean) keep behaving exactly as before.
+    const eligibleUntil =
+      couponData.eligibleUntilOrders ?? (couponData.firstOrderOnly ? 1 : undefined);
+    if (eligibleUntil && eligibleUntil > 0) {
+      firestoreData.eligibleUntilOrders = eligibleUntil;
+      firestoreData.firstOrderOnly = eligibleUntil === 1;
     }
 
     await couponRef.set(firestoreData);
@@ -375,19 +387,30 @@ export const validateCoupon = async (
       };
     }
 
-    // First-order-only check
-    if (coupon.firstOrderOnly && userId) {
+    // Order-count eligibility: usable only while the customer still has fewer
+    // than `eligibleUntilOrders` orders behind them. firstOrderOnly is the
+    // legacy spelling of the same rule with a limit of 1.
+    const orderLimit =
+      (coupon as any).eligibleUntilOrders ?? (coupon.firstOrderOnly ? 1 : 0);
+
+    if (orderLimit > 0 && userId) {
       const prior = await db
         .collection("bookings")
         .where("userId", "==", userId)
         .where("status", "not-in", ["Cancelled"])
-        .limit(1)
+        // One more than the limit is enough to know it has been exceeded; there
+        // is no reason to read a customer's entire order history here.
+        .limit(orderLimit)
         .get();
-      if (!prior.empty) {
+
+      if (prior.size >= orderLimit) {
         return {
           isValid: false,
           discountAmount: 0,
-          message: "This coupon is valid for first order only",
+          message:
+            orderLimit === 1
+              ? "This coupon is valid for first order only"
+              : `This coupon is only valid during your first ${orderLimit} orders`,
         };
       }
     }

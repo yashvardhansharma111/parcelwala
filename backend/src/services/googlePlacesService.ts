@@ -48,15 +48,23 @@ export const isGooglePlacesConfigured = (): boolean => !!getKey().trim();
 export const googleAddressAutocomplete = async (
   query: string,
   limit: number = 8,
-  city?: string
+  city?: string,
+  /** Where the customer is, used to bias results towards their own city. */
+  origin?: { lat: number; lon: number }
 ): Promise<PlaceSuggestion[]> => {
   const key = getKey();
   if (!key) return [];
 
-  const q = city?.trim() ? `${query.trim()} ${city.trim()}` : query.trim();
+  // The query is sent as typed. It used to have the city appended
+  // (`"${query} ${city}"`), which filters rather than ranks: searching for a
+  // landmark in another city returned nothing, because the city name was part
+  // of the text being matched. Local-first is a ranking job, not a filter.
+  const q = query.trim();
   if (q.length < 2) return [];
 
-  const cacheKey = `gplace:ac:${q}:${limit}`;
+  const cacheKey = `gplace:ac:${q}:${limit}:${city || ""}:${
+    origin ? `${origin.lat.toFixed(2)},${origin.lon.toFixed(2)}` : ""
+  }`;
   const cached = cacheService.get<PlaceSuggestion[]>(cacheKey);
   if (cached) return cached;
 
@@ -68,6 +76,11 @@ export const googleAddressAutocomplete = async (
         key,
         components: "country:in",
         language: "en",
+        // Proximity bias, deliberately without strictbounds: nearby results
+        // rank first, but somewhere further away is still reachable.
+        ...(origin
+          ? { location: `${origin.lat},${origin.lon}`, radius: 30000, origin: `${origin.lat},${origin.lon}` }
+          : {}),
       },
       timeout: 8000,
     }
@@ -78,7 +91,18 @@ export const googleAddressAutocomplete = async (
     return [];
   }
 
-  const predictions = (data.predictions || []).slice(0, limit);
+  // Google's proximity bias is a hint, not an ordering guarantee, so the
+  // customer's own city is pulled to the top explicitly. Stable within each
+  // group, so Google's relevance order is otherwise preserved.
+  const wanted = (city || "").trim().toLowerCase();
+  const ranked = [...(data.predictions || [])];
+  if (wanted) {
+    const inCity = (p: any) =>
+      String(p.description || "").toLowerCase().includes(wanted) ? 0 : 1;
+    ranked.sort((a, b) => inCity(a) - inCity(b));
+  }
+
+  const predictions = ranked.slice(0, limit);
   const results: PlaceSuggestion[] = predictions.map((p: any) => {
     const main = p.structured_formatting?.main_text || p.description || "";
     const secondary = p.structured_formatting?.secondary_text || "";

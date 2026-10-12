@@ -40,8 +40,31 @@ app.use(
 // Handle preflight requests
 app.options("*", cors());
 
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: true }));
+/**
+ * Body limits.
+ *
+ * bodyParser.json() defaults to 100kb, which is far below any real photo: a
+ * camera selfie base64-encodes to several hundred kB at least, so uploads were
+ * rejected with "request entity too large" before the handler ran — and well
+ * before R2 was involved, which made it look like a storage problem.
+ *
+ * Image routes get a limit sized to the 8MB cap in storageService plus base64's
+ * ~33% overhead. Everything else stays small deliberately: a large global limit
+ * would let any endpoint accept multi-megabyte bodies.
+ *
+ * These are mounted BEFORE the global parser because body-parser marks a request
+ * as parsed and later instances skip it — so the first one to match wins.
+ */
+/** KYC document uploads and proof-of-delivery signatures — the only base64 routes. */
+const isImageUpload = (path: string) => /\/kyc\/upload$|\/pod$/.test(path);
+
+const largeJson = bodyParser.json({ limit: "12mb" });
+app.use((req, res, next) =>
+  isImageUpload(req.path) ? largeJson(req, res, next) : next()
+);
+
+app.use(bodyParser.json({ limit: "1mb" }));
+app.use(bodyParser.urlencoded({ extended: true, limit: "1mb" }));
 
 // Health check
 app.get("/health", async (req, res) => {

@@ -22,11 +22,14 @@ router.post("/me/kyc/upload", riderController.uploadKycDocument);
 router.post("/me/kyc/verify-pan", riderController.verifyPan);
 router.post("/me/kyc/verify-dl", riderController.verifyDl);
 router.post("/me/kyc/initiate-digilocker", riderController.initiateDigilocker);
+// Asks the provider for the real outcome — the browser redirect is not reliable.
+router.get("/me/kyc/digilocker-status", riderController.getDigilockerStatus);
 
 router.get("/jobs/open", riderController.getOpenJobs);
 router.get("/jobs/mine", riderController.getMyJobs);
 router.get("/jobs/:id", riderController.getJobById);
 router.post("/jobs/:id/accept", riderController.acceptJob);
+router.post("/jobs/:id/decline", riderController.declineJob);
 router.patch("/jobs/:id/status", riderController.updateJobStatus);
 router.post("/jobs/:id/trip", riderController.advanceTrip);
 router.patch("/jobs/:id/pod", riderController.updateJobPod);
@@ -41,5 +44,6 @@ router.get("/earnings", riderController.getEarnings);
 router.get("/wallet", riderController.getWallet);
 router.post("/wallet/withdraw", riderController.requestWithdrawal);
 router.get("/wallet/transactions", riderController.getTransactions);
+router.get("/rate-card", riderController.getRiderRateCard);
 
 export default router;

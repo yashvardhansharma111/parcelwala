@@ -19,7 +19,8 @@ import { createError } from "../utils/errorHandler";
 const ACCOUNT_ID = process.env.R2_ACCOUNT_ID || "";
 const ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || "";
 const SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || "";
-const BUCKET = process.env.R2_BUCKET || "";
+/** Both spellings accepted — Cloudflare's own UI calls it "bucket name". */
+const BUCKET = process.env.R2_BUCKET || process.env.R2_BUCKET_NAME || "";
 /** No trailing slash — object keys are appended directly. */
 const PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
 

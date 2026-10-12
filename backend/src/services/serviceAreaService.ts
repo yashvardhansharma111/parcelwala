@@ -15,39 +15,97 @@ import { db } from "../config/firebase";
 import * as admin from "firebase-admin";
 import { calculateDistance } from "./distanceService";
 
+export type GeoPoint = { lat: number; lon: number };
+
 export interface ServiceArea {
   id: string;
   name: string;
   city?: string;
+  /** "circle" (lat/lon/radiusKm) or "polygon" (drawn boundary). */
+  type?: "circle" | "polygon";
+  /** Circle centre. Also used as the map focus for a polygon. */
   lat: number;
   lon: number;
   radiusKm: number;
+  /** Ordered vertices for a polygon area. Closing vertex is implied. */
+  polygon?: GeoPoint[];
   isActive: boolean;
   createdAt: any;
   updatedAt: any;
 }
+
+/**
+ * Ray casting: count how many times a ray from the point crosses the polygon's
+ * edges. An odd count means the point is inside.
+ *
+ * Longitude/latitude are treated as plane coordinates. Over a city-sized
+ * boundary the distortion is far smaller than the precision anyone draws a
+ * geofence with, and unlike the haversine path this needs no projection.
+ */
+export const isPointInPolygon = (point: GeoPoint, polygon: GeoPoint[]): boolean => {
+  if (!Array.isArray(polygon) || polygon.length < 3) return false;
+
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].lon;
+    const yi = polygon[i].lat;
+    const xj = polygon[j].lon;
+    const yj = polygon[j].lat;
+
+    const straddles = yi > point.lat !== yj > point.lat;
+    if (!straddles) continue;
+
+    // Longitude of the edge at this latitude.
+    const crossLon = ((xj - xi) * (point.lat - yi)) / (yj - yi) + xi;
+    if (point.lon < crossLon) inside = !inside;
+  }
+  return inside;
+};
+
+/** True when the point falls inside this area, whatever shape it is. */
+export const isPointInArea = (point: GeoPoint, area: Partial<ServiceArea>): boolean => {
+  if (area.type === "polygon" && area.polygon?.length) {
+    return isPointInPolygon(point, area.polygon);
+  }
+  if (typeof area.lat !== "number" || typeof area.lon !== "number") return false;
+  return (
+    calculateDistance(point, { lat: area.lat, lon: area.lon }) <= (area.radiusKm ?? 0)
+  );
+};
 
 export const getAllServiceAreas = async (): Promise<ServiceArea[]> => {
   const snap = await db.collection("serviceAreas").orderBy("createdAt", "desc").get();
   return snap.docs.map((doc) => ({ id: doc.id, ...doc.data() } as ServiceArea));
 };
 
+export type ServiceAreaInput = {
+  name: string;
+  city?: string;
+  type?: "circle" | "polygon";
+  lat: number;
+  lon: number;
+  radiusKm?: number;
+  polygon?: GeoPoint[];
+  isActive?: boolean;
+};
+
 export const createServiceArea = async (
-  name: string,
-  lat: number,
-  lon: number,
-  radiusKm: number,
-  city?: string,
-  isActive = true
+  input: ServiceAreaInput
 ): Promise<ServiceArea> => {
   const now = admin.firestore.FieldValue.serverTimestamp();
+  const type = input.type === "polygon" ? "polygon" : "circle";
+
   const ref = await db.collection("serviceAreas").add({
-    name,
-    city: city || null,
-    lat,
-    lon,
-    radiusKm,
-    isActive,
+    name: input.name,
+    city: input.city || null,
+    type,
+    // A polygon still stores lat/lon so the map has somewhere to open, and so a
+    // client that has not learnt about polygons yet has a usable centre.
+    lat: input.lat,
+    lon: input.lon,
+    radiusKm: type === "circle" ? input.radiusKm ?? 0 : 0,
+    polygon: type === "polygon" ? input.polygon ?? [] : null,
+    isActive: input.isActive !== false,
     createdAt: now,
     updatedAt: now,
   });
@@ -55,9 +113,20 @@ export const createServiceArea = async (
   return { id: doc.id, ...doc.data() } as ServiceArea;
 };
 
+/** Centroid of a drawn boundary — used as its map focus. */
+export const polygonCentroid = (polygon: GeoPoint[]): GeoPoint => ({
+  lat: polygon.reduce((n, p) => n + p.lat, 0) / polygon.length,
+  lon: polygon.reduce((n, p) => n + p.lon, 0) / polygon.length,
+});
+
 export const updateServiceArea = async (
   id: string,
-  updates: Partial<Pick<ServiceArea, "name" | "city" | "lat" | "lon" | "radiusKm" | "isActive">>
+  updates: Partial<
+    Pick<
+      ServiceArea,
+      "name" | "city" | "type" | "lat" | "lon" | "radiusKm" | "polygon" | "isActive"
+    >
+  >
 ): Promise<void> => {
   await db.collection("serviceAreas").doc(id).update({
     ...updates,
@@ -99,9 +168,8 @@ export const isLocationServiceable = async (
 
   let matched: string | undefined;
   for (const doc of snap.docs) {
-    const area = doc.data();
-    const dist = calculateDistance({ lat, lon }, { lat: area.lat, lon: area.lon });
-    if (dist <= area.radiusKm) {
+    const area = doc.data() as ServiceArea;
+    if (isPointInArea({ lat, lon }, area)) {
       matched = area.name;
       break;
     }

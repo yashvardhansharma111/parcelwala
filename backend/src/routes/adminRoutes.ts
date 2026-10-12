@@ -32,6 +32,8 @@ router.post("/notifications/send", requireSuperAdmin, notificationController.sen
 // City management (Super admin only)
 router.post("/cities", requireSuperAdmin, cityController.createCity);
 router.get("/cities", cityController.getAllCities);
+router.get("/cities/metrics", cityController.getCityMetrics);
+router.patch("/cities/:id/playbook", requireSuperAdmin, cityController.updateCityPlaybook);
 router.put("/cities/:id", requireSuperAdmin, cityController.updateCity);
 router.delete("/cities/:id", requireSuperAdmin, cityController.deleteCity);
 
@@ -41,6 +43,10 @@ router.get("/cities/routes", cityController.getAllCityRoutes);
 router.delete("/cities/routes/:id", requireSuperAdmin, cityController.deleteCityRoute);
 
 // Rider management
+// ── Customers ────────────────────────────────────────────────────────────────
+router.get("/users", adminController.getAllUsers);
+router.post("/users/:id/block", adminController.setUserBlocked);
+
 router.get("/riders", adminController.getAllRiders);
 router.post("/riders", adminController.createRider);
 router.patch("/riders/:id", adminController.updateRider);

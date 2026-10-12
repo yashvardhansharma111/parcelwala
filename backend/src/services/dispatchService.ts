@@ -48,7 +48,22 @@ export const offerBookingToNearbyRiders = async (bookingId: string): Promise<voi
 
     const pickup = getPickupPoint(booking);
     const nearby = await findNearbyOnlineRiders(pickup);
-    const riderIds = nearby.map((r) => r.userId);
+
+    // Anyone who already turned this job down must not be offered it again.
+    // declineBooking re-dispatches so the order keeps moving, and without this
+    // filter the rider who just declined is still "nearby and online", so they
+    // were re-offered within a second — the offer reappearing over and over.
+    const declinedBy: string[] = booking.declinedBy || [];
+    const riderIds = nearby
+      .map((r) => r.userId)
+      .filter((id) => !declinedBy.includes(id));
+
+    if (declinedBy.length) {
+      console.log(
+        `[Dispatch] ${bookingId}: ${nearby.length} nearby, ${declinedBy.length} already declined ` +
+          `(${JSON.stringify(declinedBy)}) -> offering to ${riderIds.length}`
+      );
+    }
 
     const settings = await getDispatchSettings();
     const offerExpiresAt = new Date(Date.now() + settings.offerTimeoutMinutes * 60 * 1000);
@@ -111,7 +126,11 @@ export const offerBookingToNearbyRiders = async (bookingId: string): Promise<voi
       ).catch(() => {});
     }
 
-    console.log(`[Dispatch] Offered booking ${bookingId} to ${riderIds.length} riders`);
+    console.log(
+      `[Dispatch] Offered booking ${bookingId} to ${riderIds.length} rider(s): ${JSON.stringify(
+        riderIds
+      )}`
+    );
   } catch (error: any) {
     console.error(`[Dispatch] offerBookingToNearbyRiders error:`, error.message);
   }
@@ -120,6 +139,55 @@ export const offerBookingToNearbyRiders = async (bookingId: string): Promise<voi
 /**
  * Rider accepts a job (transaction — first wins)
  */
+/**
+ * Record that a rider has turned this job down.
+ *
+ * Declining used to be purely local: the sheet closed and nothing else happened.
+ * The booking stayed unassigned and still matched this rider, so the next poll —
+ * or the next app launch, which resets the in-memory "seen" set — offered it
+ * straight back with a fresh 30-second timer.
+ *
+ * Covers an explicit decline and an expiry alike: both mean "not this rider".
+ */
+export const declineBooking = async (
+  bookingId: string,
+  riderId: string,
+  reason: "declined" | "timeout" = "declined"
+): Promise<void> => {
+  const ref = db.collection("bookings").doc(bookingId);
+  const snap = await ref.get();
+  if (!snap.exists) return; // nothing to record against
+
+  const data = snap.data()!;
+  // Already assigned — the decline is irrelevant now.
+  if (data.riderId || data.assignmentStatus === "assigned") {
+    console.log(
+      `[Dispatch] decline ignored for ${bookingId} by ${riderId} — already assigned to ${data.riderId}`
+    );
+    return;
+  }
+
+  await ref.update({
+    declinedBy: admin.firestore.FieldValue.arrayUnion(riderId),
+    offeredTo: admin.firestore.FieldValue.arrayRemove(riderId),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  // Read back rather than trusting the write: this is the exact state the
+  // re-dispatch below will filter on, and a decline that silently fails to
+  // persist is what made the offer come straight back.
+  const after = (await ref.get()).data() || {};
+  console.log(
+    `[Dispatch] ${bookingId} ${reason} by ${riderId} — declinedBy=${JSON.stringify(
+      after.declinedBy || []
+    )} offeredTo=${JSON.stringify(after.offeredTo || [])}`
+  );
+
+  // Hand it on: with this rider out, look for someone else rather than leaving
+  // the booking idle until the next sweep.
+  offerBookingToNearbyRiders(bookingId).catch(() => {});
+};
+
 export const acceptBooking = async (bookingId: string, riderId: string): Promise<Booking> => {
   const rider = await getRiderById(riderId);
   if (!rider || !rider.isActive) {
@@ -135,6 +203,11 @@ export const acceptBooking = async (bookingId: string, riderId: string): Promise
     if (!snap.exists) throw createError("Booking not found", 404);
 
     const data = snap.data()!;
+    if (data.serviceType === "intercity") {
+      // Belt and braces: the job should never have been visible, but acceptance
+      // is the step that actually assigns, so it is guarded here too.
+      throw createError("Intercity bookings are handled by the ParcelWalah team", 403);
+    }
     if (data.status !== "Created") {
       throw createError("Booking is not available for acceptance", 400);
     }
@@ -305,13 +378,20 @@ export const checkOfferTimeouts = async (): Promise<void> => {
       offeredAt < cutoff;
 
     if (expired && !data.timeoutNotified) {
+      // Auto-cancel rather than leaving it open indefinitely. It used to be
+      // marked no_rider and left as Created, so an unaccepted order sat in the
+      // dispatch pool forever and kept resurfacing whenever a rider came online.
       await doc.ref.update({
         timeoutNotified: true,
-        // Set to no_rider so customer sees this
         assignmentStatus: "no_rider",
+        status: "Cancelled",
+        cancellationReason: "No rider accepted in time",
+        cancelledBy: "system",
+        cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
         noRiderAvailableAt: admin.firestore.FieldValue.serverTimestamp(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
+      console.log(`[Dispatch] ${doc.id} auto-cancelled — no rider accepted within the offer window`);
       try {
         const { notifyAdminsNoRider } = await import("./notificationService");
         await notifyAdminsNoRider(doc.id, data.trackingNumber);
@@ -342,7 +422,7 @@ export type JobWithDistances = Booking & {
   pickupToDropKm?: number | null;   // pickup → drop (trip length)
 };
 
-const computeDistances = async (
+export const computeDistances = async (
   booking: Booking,
   riderLocation?: { lat: number; lon: number } | null
 ): Promise<{ distanceKm: number | null; pickupToDropKm: number | null }> => {
@@ -374,7 +454,13 @@ export const listOpenJobsForRider = async (
   await checkOfferTimeouts();
 
   const rider = await getRiderById(riderId);
-  const riderLocation = rider?.lastLocation
+
+  // Off duty means no offers. The app polls this endpoint independently of FCM,
+  // so without this check an off-duty rider still got order popups — the list
+  // was gated on being authenticated, not on being available.
+  if (!rider || !rider.isActive || !rider.isOnline) return [];
+
+  const riderLocation = rider.lastLocation
     ? { lat: rider.lastLocation.lat, lon: rider.lastLocation.lon }
     : null;
 
@@ -387,6 +473,16 @@ export const listOpenJobsForRider = async (
   for (const doc of snapshot.docs) {
     const data = doc.data();
     if (data.riderId || data.assignmentStatus === "assigned") continue;
+
+    // Intercity is run by the ops team from the admin panel, never offered to
+    // riders. Dispatch already skips it for push, but this list is a separate
+    // path — without the same rule an intercity booking still surfaced here and
+    // a rider could accept it.
+    if (data.serviceType === "intercity") continue;
+
+    // Never show a rider a job they have already turned down or let expire.
+    const declinedBy: string[] = data.declinedBy || [];
+    if (declinedBy.includes(riderId)) continue;
 
     const offeredTo: string[] = data.offeredTo || [];
     const status = data.assignmentStatus || "unassigned";

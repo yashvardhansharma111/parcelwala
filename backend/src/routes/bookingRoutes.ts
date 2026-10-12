@@ -22,6 +22,7 @@ router.get("/admin/statistics", requireRole("admin"), bookingController.getBooki
 router.get("/admin/cod-pending", requireRole("admin"), bookingController.getUnsettledCod);
 router.get("/admin/withdrawals", requireRole("admin"), bookingController.getWithdrawalRequests);
 router.post("/admin/withdrawals/:id/process", requireRole("admin"), bookingController.processWithdrawal);
+router.post("/admin/withdrawals/reconcile", requireRole("admin"), bookingController.reconcilePayouts);
 router.post("/admin/:id/override-otp", requireRole("admin"), bookingController.adminOverrideOtp);
 router.post("/admin/:id/cod-settle", requireRole("admin"), bookingController.settleCod);
 router.post("/admin/:id/cancel", requireRole("admin"), bookingController.adminCancelBooking);

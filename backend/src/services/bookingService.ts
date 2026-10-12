@@ -233,6 +233,8 @@ export interface Booking {
   riderPhone?: string;
   assignmentStatus?: AssignmentStatus;
   offeredTo?: string[];
+  /** Riders who turned this job down; they must never be offered it again. */
+  declinedBy?: string[];
   assignedAt?: Date;
   offerExpiresAt?: Date;
   // COD collection by rider
@@ -323,6 +325,7 @@ export const mapBookingDoc = (id: string, data: any): Booking => ({
   riderPhone: data.riderPhone,
   assignmentStatus: data.assignmentStatus,
   offeredTo: data.offeredTo,
+  declinedBy: data.declinedBy || [],
   assignedAt: data.assignedAt?.toDate?.() || data.assignedAt,
   offerExpiresAt: data.offerExpiresAt?.toDate?.() || data.offerExpiresAt,
   codCollected: data.codCollected,
@@ -1583,18 +1586,28 @@ export const updateBookingStatusByRider = async (
     // Settle the rider's books for this trip.
     if (booking.fare) {
       try {
-        const { creditTripEarning, debitCodCollected } = await import("./earningsService");
+        const { creditTripEarning, creditCashEarning } = await import("./earningsService");
         const { getPricingSettings } = await import("./pricingService");
 
-        await creditTripEarning(riderId, bookingId, booking.fare);
-
-        // On COD the rider is walking away with the customer's cash, so the full
-        // amount is booked against them until they deposit it. Skipping this is
-        // what previously let them keep the cash and the earning both.
+        // Where the money already is decides which book it goes in.
+        //
+        // Cash: the customer paid the rider directly, so it is theirs — recorded
+        // in the passbook, wallet untouched. Prepaid: the company holds it and
+        // owes the rider, so the wallet is credited.
+        //
+        // This keys on codCollected, NOT on paymentStatus. Collecting the cash
+        // sets paymentStatus to "paid" (see markCodCollectedByRider), so a
+        // `paymentStatus !== "paid"` test is already false by the time earnings
+        // settle. paymentStatus answers "has this order been paid for"; the
+        // question here is "did the rider take the money".
         const tookCash =
-          booking.paymentMethod === "cod" && booking.paymentStatus !== "paid";
+          booking.paymentMethod === "cod" &&
+          (booking.codCollected === true || booking.paymentStatus !== "paid");
+
         if (tookCash) {
-          await debitCodCollected(riderId, bookingId, booking.fare);
+          await creditCashEarning(riderId, bookingId, booking.fare);
+        } else {
+          await creditTripEarning(riderId, bookingId, booking.fare);
         }
 
         const pricing = await getPricingSettings();
@@ -1606,7 +1619,7 @@ export const updateBookingStatusByRider = async (
         sendNotificationToUser(riderId, {
           title: "₹ Earnings Credited",
           body: tookCash
-            ? `₹${riderShare} earned on ${booking.trackingNumber}. ₹${booking.fare} cash collected is due for deposit.`
+            ? `₹${riderShare} earned on ${booking.trackingNumber} — you already have it in cash.`
             : `₹${riderShare} credited to your wallet for delivery ${booking.trackingNumber}.`,
           data: { type: "earning_credited", bookingId, amount: riderShare },
         }).catch(() => {});
@@ -1644,7 +1657,9 @@ export const markCodCollectedByRider = async (
     codCollected: true,
     codCollectedAt: admin.firestore.FieldValue.serverTimestamp(),
     codCollectedBy: riderId,
-    codSettlementStatus: "pending",
+    // The cash is the rider's earning, not a float they owe back, so there is
+    // no deposit for an admin to confirm.
+    codSettlementStatus: "not_applicable",
     paymentStatus: "paid",
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
   });

@@ -100,14 +100,49 @@ export interface PanVerificationResult {
   [key: string]: any;
 }
 
+/**
+ * Shaped from the provider's documented response, which is nested and uses
+ * snake_case — nothing like the flat camelCase this used to assume. The old
+ * interface asked for `vehicleClass` and `validUpto`, neither of which the API
+ * returns at all, so every verification stored nulls while reporting success.
+ *
+ *   { success, status, data: { document_id, name, date_of_birth, dependent_name,
+ *       address, pincode, validity: { non_transport: { issue_date, expiry_date },
+ *       transport?: {...} }, rto_details: { state, authority } } }
+ */
 export interface DlVerificationResult {
+  licenceNumber?: string;
   name?: string;
   dob?: string;
-  vehicleClass?: string;
-  validUpto?: string;
+  /** Father/guardian, as printed on the licence. */
+  dependentName?: string;
+  address?: string;
+  pincode?: string;
   issueDate?: string;
+  /** Latest expiry across all licence classes held. */
+  validUpto?: string;
+  /** True when every class on the licence has already expired. */
+  isExpired?: boolean;
+  /** Provider's own verdict, e.g. "Active". Anything else is not roadworthy. */
+  licenceStatus?: string;
+  /** e.g. ["MCWG", "LMV", "TRANS"] — MCWG is the one that matters for a bike. */
+  vehicleClasses?: string[];
+  rtoState?: string;
+  rtoAuthority?: string;
+  bloodGroup?: string;
+  /** Untouched provider payload, for support and audit. */
+  raw?: any;
   [key: string]: any;
 }
+
+/**
+ * Indian licence numbers are printed with spaces and hyphens that vary by state
+ * (MP09 20190001234, MH-47-20190020741), but the provider matches on the bare
+ * alphanumeric form. Without this a rider who types the number exactly as it
+ * appears on their licence gets "Record is invalid or does not exist".
+ */
+export const normalizeLicenceNumber = (raw: string): string =>
+  (raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 export interface DigilockerInitiateResult {
   requestId: string;
@@ -127,14 +162,61 @@ export const verifyDrivingLicence = async (
   licenceNumber: string,
   dob: string
 ): Promise<DlVerificationResult> => {
+  const licence = normalizeLicenceNumber(licenceNumber);
+  if (licence.length < 8 || licence.length > 20) {
+    throw createError(
+      "Enter a valid driving licence number (e.g. MH4720190020741)",
+      400
+    );
+  }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
     throw createError("DOB must be in YYYY-MM-DD format", 400);
   }
+
   const data = await cgpeyPost("/api/v1/verify/driving_licence", {
-    licence_number: licenceNumber,
+    licence_number: licence,
     dob,
   });
-  return (data.data || data.result || data) as DlVerificationResult;
+
+  const d = data.data || data.result || data;
+
+  // A licence carries one validity block per class held — non_transport for a
+  // private licence, transport for a commercial one, often both. The licence is
+  // only really expired once the last of them has lapsed, so take the maximum
+  // rather than reading non_transport and assuming it is the whole story.
+  const validity = d?.validity || {};
+  const expiries = Object.values(validity)
+    .map((v: any) => v?.expiry_date)
+    .filter(Boolean) as string[];
+  const issues = Object.values(validity)
+    .map((v: any) => v?.issue_date)
+    .filter(Boolean) as string[];
+
+  const validUpto = expiries.sort().pop();
+  const issueDate = issues.sort().shift();
+
+  return {
+    licenceNumber: d?.document_id || licence,
+    // The live feed returns names with doubled spaces ("MUBAREEK  KHAN").
+    name: d?.name ? String(d.name).replace(/\s+/g, " ").trim() : undefined,
+    dob: d?.date_of_birth ?? undefined,
+    dependentName: d?.dependent_name ?? undefined,
+    address: d?.address ?? undefined,
+    pincode: d?.pincode ?? undefined,
+    issueDate,
+    validUpto,
+    isExpired: validUpto ? new Date(validUpto) < new Date() : undefined,
+    licenceStatus: d?.licence_status ?? undefined,
+    vehicleClasses: Array.isArray(d?.vehicle_class_details)
+      ? d.vehicle_class_details.map((c: any) => c?.category).filter(Boolean)
+      : undefined,
+    rtoState: d?.rto_details?.state ?? undefined,
+    // Documented as `authority`, but the live feed sends `rto`. Read both rather
+    // than trusting either one.
+    rtoAuthority: d?.rto_details?.authority ?? d?.rto_details?.rto ?? undefined,
+    bloodGroup: d?.blood_group ?? undefined,
+    raw: d,
+  };
 };
 
 export const initiateDigilocker = async (
@@ -176,4 +258,76 @@ export const initiateDigilocker = async (
   }
 
   return { requestId, url, ...result };
+};
+
+export interface DigilockerStatus {
+  /** True only when CGPEY says the Aadhaar consent actually completed. */
+  verified: boolean;
+  /** Provider's own word for the state, kept for logging and the admin view. */
+  status?: string;
+  /** Why it is not verified yet — pending consent, expired record, etc. */
+  reason?: string;
+  aadhaarLast4?: string;
+  name?: string;
+  dob?: string;
+  gender?: string;
+  address?: string;
+  state?: string;
+  district?: string;
+  pincode?: string;
+}
+
+/**
+ * Ask CGPEY what actually happened to a DigiLocker record.
+ *
+ * This is the only honest answer to "did this rider verify their Aadhaar".
+ * Before it existed the app marked the rider verified the instant the browser
+ * opened, and the server marked them verified whenever anything hit the
+ * callback URL — so a rider who opened DigiLocker and immediately closed it
+ * looked verified in the app while the admin portal, reading the server's own
+ * field, correctly showed nothing. Neither side was asking the provider.
+ *
+ * Returns rather than throws when the record simply is not done. A pending
+ * consent is an ordinary state, not an error, and the reconciliation sweep must
+ * be able to walk a list of riders without one unfinished record aborting it.
+ */
+export const fetchDigilockerStatus = async (
+  recordId: string
+): Promise<DigilockerStatus> => {
+  if (!recordId) return { verified: false, reason: "No DigiLocker record for this rider" };
+
+  let data: any;
+  try {
+    data = await cgpeyPost("/api/v1/digilocker/complete", { recordId });
+  } catch (err: any) {
+    // 502 means the provider rejected *this server* (IP allowlist, credentials).
+    // That is an outage, not a verdict on the rider, so it must not be recorded
+    // as "not verified" — rethrow and let the caller leave the state untouched.
+    if (err?.statusCode === 502 || err?.status === 502) throw err;
+    return { verified: false, reason: err?.message || "DigiLocker not completed" };
+  }
+
+  const d = data?.data || data?.result || {};
+  const status = String(data?.status || d?.status || "").toUpperCase();
+
+  // Documented as "VERIFIED". Anything else — PENDING, EXPIRED, FAILED — is not
+  // a pass, and must never be treated as one.
+  const verified = status === "VERIFIED" || status === "SUCCESS";
+
+  // Arrives masked, e.g. "XXXX XXXX 7890".
+  const digits = String(d?.aadhaarNumber || "").replace(/\D/g, "");
+
+  return {
+    verified,
+    status: status || undefined,
+    reason: verified ? undefined : `DigiLocker status is ${status || "unknown"}`,
+    aadhaarLast4: digits.length >= 4 ? digits.slice(-4) : undefined,
+    name: d?.aadhaarName ? String(d.aadhaarName).replace(/\s+/g, " ").trim() : undefined,
+    dob: d?.dob || d?.dateOfBirth || undefined,
+    gender: d?.gender || undefined,
+    address: d?.address || undefined,
+    state: d?.state || undefined,
+    district: d?.district || undefined,
+    pincode: d?.pincode || undefined,
+  };
 };

@@ -642,6 +642,16 @@ export const getWithdrawalRequests = async (req: Request, res: Response, next: N
   }
 };
 
+export const reconcilePayouts = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { reconcilePayouts: run } = await import("../services/earningsService");
+    const result = await run();
+    res.json({ success: true, data: result });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const processWithdrawal = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;

@@ -25,7 +25,7 @@ export const getAutocomplete = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { q, limit, city } = req.query;
+    const { q, limit, city, lat, lon } = req.query;
 
     if (!q || typeof q !== "string") {
       throw createError("Query parameter 'q' is required", 400);
@@ -37,7 +37,13 @@ export const getAutocomplete = async (
     const limitNum = limit ? parseInt(limit as string, 10) : 8;
     const cityBias = typeof city === "string" ? city : undefined;
 
-    const suggestions = await googleAddressAutocomplete(q, limitNum, cityBias);
+    // Coordinates are optional; without them we still rank by city name.
+    const latN = Number(lat);
+    const lonN = Number(lon);
+    const origin =
+      Number.isFinite(latN) && Number.isFinite(lonN) ? { lat: latN, lon: lonN } : undefined;
+
+    const suggestions = await googleAddressAutocomplete(q, limitNum, cityBias, origin);
 
     res.json({
       success: true,
@@ -186,22 +192,31 @@ const GST_RATE = 0.18;
  * - 0–3 kg: ₹50 flat
  * - 3–5 kg: ₹70 + 18% GST (= ₹83)
  */
-const calcIntercityFare = (weightInKg: number, parcelType?: string): {
-  baseFare: number; gst: number; totalFare: number; isIntercity: true;
-} => {
+/**
+ * Intercity fare — flat, by weight band, from the configurable rate card.
+ *
+ * These numbers used to be hardcoded here, so they could not be changed without
+ * a deploy and could not differ by city at all. They now come from the city's
+ * rate card, falling back to the global one.
+ */
+const calcIntercityFare = async (
+  weightInKg: number,
+  parcelType?: string,
+  city?: string
+): Promise<{ baseFare: number; gst: number; totalFare: number; isIntercity: true }> => {
+  const { resolvePricing } = await import("../services/pricingService");
+  const { pricing } = await resolvePricing(city);
+
   const type = (parcelType || "").toLowerCase();
   const isDoc = type === "document" || type === "lifafa";
-  let baseFare: number;
-  let gst = 0;
 
-  if (isDoc) {
-    baseFare = 30;
-  } else if (weightInKg <= 3) {
-    baseFare = 50;
-  } else {
-    baseFare = 80;
-  }
+  const baseFare = isDoc
+    ? pricing.intercityDocFare
+    : weightInKg <= 3
+    ? pricing.intercityUpto3Fare
+    : pricing.intercityAbove3Fare;
 
+  const gst = Math.round((baseFare * (pricing.intercityGstPct || 0)) / 100);
   return { baseFare, gst, totalFare: baseFare + gst, isIntercity: true };
 };
 
@@ -229,15 +244,30 @@ export const calculateBookingFare = async (
       throw createError("Weight must be a positive number", 400);
     }
 
-    // Intercity: different cities → flat-rate pricing (no distance needed)
+    // Which service this is, decided by what the app asked for.
+    //
+    // This used to be inferred by comparing the two city strings, which quietly
+    // broke C2C: a hyperlocal run from Ratlam to Jaora has two different city
+    // names, so it was priced as intercity and capped at the flat band fare —
+    // "C2C never goes above 50". The app knows which product the customer chose,
+    // so it says so, and the city comparison is only a fallback for older
+    // clients that do not send serviceType yet.
     const normalizeCity = (c?: string) => (c || "").trim().toLowerCase();
+    const requestedType = String(req.body.serviceType || "").toLowerCase();
+
     const isIntercity =
-      normalizeCity(pickupCity) &&
-      normalizeCity(dropCity) &&
-      normalizeCity(pickupCity) !== normalizeCity(dropCity);
+      requestedType === "intercity"
+        ? true
+        : requestedType === "hyperlocal"
+        ? false
+        : !!(
+            normalizeCity(pickupCity) &&
+            normalizeCity(dropCity) &&
+            normalizeCity(pickupCity) !== normalizeCity(dropCity)
+          );
 
     if (isIntercity) {
-      const intercity = calcIntercityFare(weight, parcelType);
+      const intercity = await calcIntercityFare(weight, parcelType, pickupCity);
       let finalFare = intercity.totalFare;
       let discountAmount = 0;
       let couponApplied = undefined;
@@ -334,6 +364,9 @@ export const calculateBookingFare = async (
         typeof waitingMinutes === "number" ? waitingMinutes : undefined,
       applyHandlingFee:
         typeof applyHandlingFee === "boolean" ? applyHandlingFee : undefined,
+      // Priced by where the parcel is collected: that is the market whose rates
+      // and rider costs apply, and it is the one end guaranteed to be served.
+      city: pickupCity,
     });
 
     let finalFare = fareCalculation.totalFare;

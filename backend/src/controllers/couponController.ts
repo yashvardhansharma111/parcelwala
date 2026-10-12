@@ -27,6 +27,7 @@ export const createCoupon = async (
       validFrom,
       validUntil,
       firstOrderOnly,
+      eligibleUntilOrders,
     } = req.body;
 
     // Validation
@@ -56,6 +57,10 @@ export const createCoupon = async (
       validFrom: new Date(validFrom),
       validUntil: new Date(validUntil),
       firstOrderOnly: !!firstOrderOnly,
+      eligibleUntilOrders:
+        eligibleUntilOrders != null && Number(eligibleUntilOrders) > 0
+          ? Number(eligibleUntilOrders)
+          : undefined,
     });
 
     res.status(201).json({

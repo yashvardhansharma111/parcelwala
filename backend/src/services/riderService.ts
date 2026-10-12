@@ -22,6 +22,9 @@ export interface Rider {
   isActive: boolean;
   isOnline: boolean;
   city?: string;
+  /** Where the rider actually is now, derived from their location heartbeat.
+   *  `city` stays the registered one an admin can set. */
+  currentCity?: string;
   lastLocation?: RiderLocation;
   vehicleInfo?: string;
   vehicleNumber?: string;
@@ -29,6 +32,27 @@ export interface Rider {
   licenseNumber?: string;
   aadhaarLast4?: string;
   selfieUrl?: string;
+
+  /**
+   * Verification state. These are written by the verify endpoints but used to be
+   * dropped by the mapper below, so the app could not tell that PAN/DL/Aadhaar
+   * had already passed — a rider who left mid-signup was sent round the paid
+   * verification APIs a second time.
+   */
+  panVerified?: boolean;
+  panNumber?: string;
+  panName?: string;
+  dlVerified?: boolean;
+  dlName?: string;
+  dlValidUpto?: string;
+  aadhaarVerified?: boolean;
+  /** Provider's state for an unfinished DigiLocker, so admin can see why. */
+  digilockerStatus?: string;
+  aadhaarName?: string;
+  licensePhotoUrl?: string;
+  aadhaarPhotoUrl?: string;
+  rcPhotoUrl?: string;
+
   kycStatus?: "pending" | "submitted" | "approved" | "rejected";
   kycSubmittedAt?: Date;
   selfRegistered?: boolean;
@@ -45,8 +69,13 @@ export interface DispatchSettings {
 
 const DEFAULT_DISPATCH: DispatchSettings = {
   radiusKm: 20,
-  offerTimeoutMinutes: 10,
-  locationStaleSeconds: 120,
+  // How long a booking may sit unaccepted before the sweep auto-cancels it.
+  // Not the 30s per-rider offer window — that one lives in the app.
+  offerTimeoutMinutes: 5,
+  // Android throttles background location aggressively (more so on ColorOS/MIUI),
+  // and a rider the server thinks is stale drops to city-level matching. Two
+  // minutes was tight enough that normal throttling cost riders precise matching.
+  locationStaleSeconds: 300,
 };
 
 const mapRider = (userId: string, data: any): Rider => ({
@@ -56,6 +85,7 @@ const mapRider = (userId: string, data: any): Rider => ({
   isActive: data.isActive !== false,
   isOnline: data.isOnline === true,
   city: data.city,
+  currentCity: data.currentCity,
   lastLocation: data.lastLocation
     ? {
         lat: data.lastLocation.lat,
@@ -69,6 +99,20 @@ const mapRider = (userId: string, data: any): Rider => ({
   licenseNumber: data.licenseNumber,
   aadhaarLast4: data.aadhaarLast4,
   selfieUrl: data.selfieUrl,
+
+  panVerified: data.panVerified === true,
+  panNumber: data.panNumber,
+  panName: data.panName,
+  dlVerified: data.dlVerified === true,
+  dlName: data.dlName,
+  dlValidUpto: data.dlValidUpto,
+  aadhaarVerified: data.aadhaarVerified === true,
+  digilockerStatus: data.digilockerStatus,
+  aadhaarName: data.aadhaarName,
+  licensePhotoUrl: data.licensePhotoUrl,
+  aadhaarPhotoUrl: data.aadhaarPhotoUrl,
+  rcPhotoUrl: data.rcPhotoUrl,
+
   kycStatus: data.kycStatus || "pending",
   kycSubmittedAt: data.kycSubmittedAt?.toDate?.() || undefined,
   selfRegistered: data.selfRegistered === true,
@@ -294,6 +338,47 @@ export const submitRiderKyc = async (
   return updated;
 };
 
+/**
+ * Keep `currentCity` in step with where the rider actually is.
+ *
+ * `city` is the city they registered in and an admin can set; it does not
+ * follow them. That is fine for records, but it was also what the home screen
+ * showed as "Current Zone" — so a rider who moved from Ratlam to Ujjain was
+ * told they were still in Ratlam.
+ *
+ * Reverse geocoding every heartbeat would be a Google call every few seconds,
+ * so this only resolves when the rider has moved a meaningful distance since
+ * the last lookup, or has no detected city yet.
+ */
+const CITY_REFRESH_KM = 10;
+
+const refreshCurrentCity = async (
+  userId: string,
+  rider: any,
+  lat: number,
+  lon: number
+): Promise<void> => {
+  try {
+    const last = rider.currentCityAt;
+    if (last?.lat != null && rider.currentCity) {
+      const moved = calculateDistance({ lat, lon }, { lat: last.lat, lon: last.lon });
+      if (moved < CITY_REFRESH_KM) return; // still in the same place
+    }
+
+    const { googleReverseGeocode } = await import("./googlePlacesService");
+    const addr = await googleReverseGeocode(lat, lon);
+    const city = addr?.city?.trim();
+    if (!city) return;
+
+    await db.collection("riders").doc(userId).update({
+      currentCity: city,
+      currentCityAt: { lat, lon, at: admin.firestore.FieldValue.serverTimestamp() },
+    });
+  } catch {
+    // Never let a geocode failure break a location heartbeat.
+  }
+};
+
 export const updateRiderLocation = async (
   userId: string,
   lat: number,
@@ -317,10 +402,34 @@ export const updateRiderLocation = async (
     },
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+
+  // Non-blocking: the heartbeat must not wait on a geocode.
+  void refreshCurrentCity(userId, rider, lat, lon);
 };
 
 /**
- * Find active online riders near a point (or matching city when no location)
+ * Does this rider count as being in the pickup's city?
+ *
+ * Checks the detected city as well as the registered one. `currentCity` comes
+ * from the location heartbeat; `city` is whatever the rider signed up with. A
+ * rider who has moved — or who simply registered in a neighbouring town — is
+ * physically available for pickups where they actually are, and matching only
+ * the registered city made them invisible the moment their location went stale.
+ */
+const riderServesCity = (rider: Rider, pickupCity?: string): boolean => {
+  if (!pickupCity) return false;
+  const want = pickupCity.trim().toLowerCase();
+  return [rider.currentCity, rider.city]
+    .filter(Boolean)
+    .some((c) => String(c).trim().toLowerCase() === want);
+};
+
+/**
+ * Find active online riders near a point (or matching city when no location).
+ *
+ * Staleness is not cosmetic here: a rider the server considers stale gets no
+ * offers at all, so every exclusion is logged with its reason. "Rider is online
+ * but receives nothing" is otherwise invisible from the outside.
  */
 export const findNearbyOnlineRiders = async (
   pickup: { lat?: number; lon?: number; city?: string }
@@ -334,35 +443,31 @@ export const findNearbyOnlineRiders = async (
 
   const now = Date.now();
   const riders: Rider[] = [];
+  const skipped: string[] = [];
 
   for (const doc of snapshot.docs) {
     const rider = mapRider(doc.id, doc.data());
     const loc = rider.lastLocation;
 
     if (pickup.lat != null && pickup.lon != null && loc) {
-      const ageSec = (now - new Date(loc.updatedAt).getTime()) / 1000;
-      // Very stale (>5× threshold, default 600 s) — city fallback only
-      if (ageSec > settings.locationStaleSeconds * 5) {
-        if (
-          pickup.city &&
-          rider.city &&
-          pickup.city.trim().toLowerCase() === rider.city.trim().toLowerCase()
-        ) {
-          riders.push(rider);
-        }
-        continue;
-      }
-      // Moderately stale (>1× threshold, default 120 s) — location unreliable; city fallback
+      const ageSec = Math.round((now - new Date(loc.updatedAt).getTime()) / 1000);
+
+      // Stale location — the coordinates are no longer trustworthy, so fall back
+      // to the city. Beyond 5× the threshold it is the same decision, kept as a
+      // separate branch only because the log should say how stale.
       if (ageSec > settings.locationStaleSeconds) {
-        if (
-          pickup.city &&
-          rider.city &&
-          pickup.city.trim().toLowerCase() === rider.city.trim().toLowerCase()
-        ) {
+        const veryStale = ageSec > settings.locationStaleSeconds * 5;
+        if (riderServesCity(rider, pickup.city)) {
           riders.push(rider);
+        } else {
+          skipped.push(
+            `${doc.id}(location ${ageSec}s old${veryStale ? ", very stale" : ""}, ` +
+              `city ${rider.currentCity || rider.city || "?"} != ${pickup.city || "?"})`
+          );
         }
         continue;
       }
+
       // Fresh location — precise radius check
       const dist = calculateDistance(
         { lat: pickup.lat, lon: pickup.lon },
@@ -370,18 +475,23 @@ export const findNearbyOnlineRiders = async (
       );
       if (dist <= settings.radiusKm) {
         riders.push(rider);
+      } else {
+        skipped.push(`${doc.id}(${dist.toFixed(1)}km away, radius ${settings.radiusKm}km)`);
       }
-    } else if (
-      pickup.city &&
-      rider.city &&
-      pickup.city.trim().toLowerCase() === rider.city.trim().toLowerCase()
-    ) {
+    } else if (riderServesCity(rider, pickup.city)) {
       riders.push(rider);
     } else if (!pickup.lat && !pickup.city) {
       // No pickup geo — offer to all online riders in area
       riders.push(rider);
+    } else {
+      skipped.push(`${doc.id}(no location, city ${rider.city || "?"} != ${pickup.city || "?"})`);
     }
   }
+
+  console.log(
+    `[Dispatch] nearby: ${snapshot.size} online, ${riders.length} eligible` +
+      (skipped.length ? ` — skipped ${skipped.join(", ")}` : "")
+  );
 
   return riders;
 };
@@ -549,4 +659,104 @@ export const selfRegisterRider = async (
     },
     { merge: true }
   );
+};
+
+/**
+ * Bring a rider's Aadhaar status in line with what the provider actually says.
+ *
+ * The DigiLocker result used to arrive only as a browser redirect back to our
+ * callback, and only if the rider happened to return. Miss that one moment —
+ * close the tab, lose signal, switch apps — and the record sat unfinished
+ * forever while the rider believed they were verified. `digilockerRequestId` was
+ * stored at initiation and then never read again.
+ *
+ * So this asks the provider instead, and is safe to call repeatedly: from the
+ * callback, from the app when the rider comes back, and from the sweep.
+ *
+ * Only ever promotes. A rider already marked verified is left alone, so a
+ * provider hiccup cannot un-verify someone who passed.
+ */
+export const reconcileDigilocker = async (
+  riderId: string
+): Promise<{ verified: boolean; status?: string; reason?: string }> => {
+  const doc = await db.collection("riders").doc(riderId).get();
+  if (!doc.exists) return { verified: false, reason: "Rider not found" };
+
+  const data = doc.data() || {};
+  if (data.aadhaarVerified === true) return { verified: true, status: "VERIFIED" };
+
+  const recordId: string = data.digilockerRequestId || "";
+  if (!recordId) {
+    return { verified: false, reason: "Aadhaar verification has not been started" };
+  }
+
+  const { fetchDigilockerStatus } = await import("./cgpeyService");
+  const result = await fetchDigilockerStatus(recordId);
+
+  if (!result.verified) {
+    // Recorded so the admin portal can say *why* it is not done, rather than
+    // leaving a blank that looks identical to "never attempted".
+    await db.collection("riders").doc(riderId).update({
+      digilockerStatus: result.status || "PENDING",
+      digilockerCheckedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[kyc] ${riderId} digilocker not verified — ${result.reason}`);
+    return { verified: false, status: result.status, reason: result.reason };
+  }
+
+  const update: Record<string, unknown> = {
+    aadhaarVerified: true,
+    aadhaarVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+    digilockerStatus: result.status || "VERIFIED",
+    digilockerCheckedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+  // Prefer the Aadhaar's own details over what the rider typed at signup.
+  if (result.aadhaarLast4) update.aadhaarLast4 = result.aadhaarLast4;
+  if (result.name) update.aadhaarName = result.name;
+  if (result.dob) update.aadhaarDob = result.dob;
+  if (result.address) update.aadhaarAddress = result.address;
+
+  await db.collection("riders").doc(riderId).update(update);
+  console.log(`[kyc] ${riderId} Aadhaar VERIFIED via DigiLocker`);
+  return { verified: true, status: result.status };
+};
+
+/**
+ * Catch up every rider whose DigiLocker was started but never resolved.
+ *
+ * Run on a timer, because the redirect is the one thing we cannot rely on.
+ */
+export const reconcilePendingDigilocker = async (): Promise<void> => {
+  const snap = await db
+    .collection("riders")
+    .where("aadhaarVerified", "==", false)
+    .get()
+    .catch(() => null);
+
+  // `aadhaarVerified` is absent — not false — on riders who never finished, so
+  // the equality query above misses exactly the ones that matter. Scan the
+  // unapproved riders instead and filter here.
+  const candidates = snap?.docs?.length
+    ? snap.docs
+    : (await db.collection("riders").where("kycStatus", "in", ["pending", "submitted", "approved"]).get()).docs;
+
+  const pending = candidates.filter((d) => {
+    const x = d.data();
+    return x.aadhaarVerified !== true && !!x.digilockerRequestId;
+  });
+
+  if (!pending.length) return;
+  console.log(`[kyc] reconciling ${pending.length} unresolved DigiLocker record(s)`);
+
+  for (const d of pending) {
+    try {
+      await reconcileDigilocker(d.id);
+    } catch (e: any) {
+      // A provider outage should stop the sweep, not mark everyone unverified.
+      console.error(`[kyc] reconcile aborted at ${d.id}: ${e?.message || e}`);
+      return;
+    }
+  }
 };

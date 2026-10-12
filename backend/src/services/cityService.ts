@@ -7,11 +7,47 @@ import * as admin from "firebase-admin";
 import { db } from "../config/firebase";
 import { createError } from "../utils/errorHandler";
 
+/**
+ * Launch stages. `live` is the only one that implies the city is taking orders;
+ * `planned` and `launching` exist so a city can be set up, staffed and priced
+ * before it is switched on.
+ */
+export type CityStage = "planned" | "launching" | "live" | "paused";
+
+/** One item on the go-live checklist. */
+export interface ChecklistItem {
+  key: string;
+  label: string;
+  done: boolean;
+  doneAt?: Date | null;
+}
+
+/** The standard playbook every new city starts from. */
+export const DEFAULT_CHECKLIST: Omit<ChecklistItem, "doneAt">[] = [
+  { key: "zone", label: "Service zone drawn and active", done: false },
+  { key: "pricing", label: "Pricing preset applied", done: false },
+  { key: "riders", label: "Supply target met (riders onboarded & KYC approved)", done: false },
+  { key: "test_order", label: "Test order completed end to end", done: false },
+  { key: "support", label: "Support number live for this city", done: false },
+  { key: "marketing", label: "Launch coupon created", done: false },
+];
+
 export interface City {
   id: string;
   name: string;
   state?: string;
   isActive: boolean;
+  stage?: CityStage;
+  launchDate?: Date | null;
+  /** Targets the launch is measured against. */
+  targetRiders?: number;
+  targetOrdersPerDay?: number;
+  /** Pricing preset for this city; falls back to global pricing when unset. */
+  baseFare?: number;
+  perKmRate?: number;
+  minFare?: number;
+  checklist?: ChecklistItem[];
+  notes?: string;
   createdAt: Date;
   updatedAt: Date;
 }

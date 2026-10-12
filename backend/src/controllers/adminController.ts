@@ -176,6 +176,90 @@ export const getAllRiders = async (req: Request, res: Response, next: NextFuncti
   }
 };
 
+/**
+ * Customers, for the admin Users page and for picking notification targets.
+ *
+ * Deliberately excludes riders and admins: this list is about the people who
+ * book parcels. Rider management already has its own screen, and mixing them
+ * makes "all customers" broadcasts quietly include staff.
+ */
+export const getAllUsers = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { db } = await import("../config/firebase");
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const limit = Math.min(Number(req.query.limit) || 500, 2000);
+
+    const snap = await db.collection("users").limit(limit).get();
+
+    let users = snap.docs
+      .map((d) => {
+        const u = d.data();
+        return {
+          id: d.id,
+          name: u.name || "",
+          phoneNumber: u.phoneNumber || "",
+          email: u.email || "",
+          city: u.city || "",
+          role: u.role || "customer",
+          // Whether a push can actually reach them — the notification screen
+          // needs this to show a truthful audience count.
+          hasPushToken: !!(u.fcmToken || u.oneSignalPlayerId),
+          totalBookings: u.totalBookings || 0,
+          isBlocked: u.isBlocked === true,
+          createdAt: u.createdAt?.toDate?.() || null,
+          lastActiveAt: u.lastActiveAt?.toDate?.() || null,
+        };
+      })
+      .filter((u) => u.role !== "rider" && u.role !== "admin");
+
+    if (search) {
+      users = users.filter(
+        (u) =>
+          u.name.toLowerCase().includes(search) ||
+          u.phoneNumber.includes(search) ||
+          u.email.toLowerCase().includes(search)
+      );
+    }
+
+    users.sort((a, b) => (b.createdAt?.getTime() || 0) - (a.createdAt?.getTime() || 0));
+
+    res.json({
+      success: true,
+      data: {
+        users,
+        total: users.length,
+        pushEnabled: users.filter((u) => u.hasPushToken).length,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Block or unblock a customer. */
+export const setUserBlocked = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const { blocked, reason } = req.body;
+    if (typeof blocked !== "boolean") throw createError("blocked (boolean) is required", 400);
+    if (blocked && !reason) throw createError("reason is required when blocking", 400);
+
+    const { db } = await import("../config/firebase");
+    const adminFb = await import("firebase-admin");
+    await db.collection("users").doc(id).update({
+      isBlocked: blocked,
+      blockedReason: blocked ? reason : null,
+      blockedAt: blocked ? adminFb.firestore.FieldValue.serverTimestamp() : null,
+      blockedBy: blocked ? req.user!.uid : null,
+      updatedAt: adminFb.firestore.FieldValue.serverTimestamp(),
+    });
+
+    res.json({ success: true, message: blocked ? "Customer blocked" : "Customer unblocked" });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const reviewKyc = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { riderId } = req.params;
@@ -333,19 +417,46 @@ export const getServiceAreas = async (req: Request, res: Response, next: NextFun
 
 export const createServiceArea = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { name, city, lat, lon, radiusKm, isActive } = req.body;
+    const { name, city, lat, lon, radiusKm, isActive, type, polygon } = req.body;
     if (!name?.trim()) throw createError("name is required", 400);
-    if (lat == null || lon == null) throw createError("lat and lon are required", 400);
-    if (!radiusKm || Number(radiusKm) <= 0) throw createError("radiusKm must be a positive number", 400);
-    const { createServiceArea: createArea } = await import("../services/serviceAreaService");
-    const area = await createArea(
-      String(name).trim(),
-      Number(lat),
-      Number(lon),
-      Number(radiusKm),
-      city ? String(city).trim() : undefined,
-      isActive !== false
+
+    const { createServiceArea: createArea, polygonCentroid } = await import(
+      "../services/serviceAreaService"
     );
+
+    const isPolygon = type === "polygon";
+
+    if (isPolygon) {
+      // Three vertices is the minimum that encloses any area at all; fewer is a
+      // line and would silently match nothing.
+      if (!Array.isArray(polygon) || polygon.length < 3) {
+        throw createError("A drawn zone needs at least 3 points", 400);
+      }
+      const bad = polygon.find(
+        (p: any) => typeof p?.lat !== "number" || typeof p?.lon !== "number"
+      );
+      if (bad) throw createError("Each zone point needs a numeric lat and lon", 400);
+    } else {
+      if (lat == null || lon == null) throw createError("lat and lon are required", 400);
+      if (!radiusKm || Number(radiusKm) <= 0) {
+        throw createError("radiusKm must be a positive number", 400);
+      }
+    }
+
+    const centre = isPolygon
+      ? polygonCentroid(polygon)
+      : { lat: Number(lat), lon: Number(lon) };
+
+    const area = await createArea({
+      name: String(name).trim(),
+      city: city ? String(city).trim() : undefined,
+      type: isPolygon ? "polygon" : "circle",
+      lat: centre.lat,
+      lon: centre.lon,
+      radiusKm: isPolygon ? 0 : Number(radiusKm),
+      polygon: isPolygon ? polygon : undefined,
+      isActive: isActive !== false,
+    });
     res.json({ success: true, area });
   } catch (error) {
     next(error);
