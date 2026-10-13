@@ -22,6 +22,7 @@ import {
 } from "../services/addressService";
 import { Address } from "../utils/types";
 import { Coords } from "../store/bookingDraftStore";
+import { getCurrentPlace } from "../hooks/useCurrentCity";
 
 type Props = {
   label: string;
@@ -60,7 +61,15 @@ export function LocationField({
         }
         setLoading(true);
         try {
-          const list = await getAutocompleteSuggestions(q, 6, cityBias);
+          // An explicit bias wins; otherwise use wherever the customer is, so
+          // their own city's results come first.
+          const here = await getCurrentPlace();
+          const list = await getAutocompleteSuggestions(
+            q,
+            6,
+            cityBias || here.city,
+            here
+          );
           setSuggestions(list);
           setOpen(true);
         } catch {

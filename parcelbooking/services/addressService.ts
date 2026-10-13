@@ -84,14 +84,15 @@ export const searchIndiaCities = async (
 export const getAutocompleteSuggestions = async (
   query: string,
   limit: number = 5,
-  city?: string
+  city?: string,
+  origin?: { lat?: number; lon?: number }
 ): Promise<AddressSuggestion[]> => {
   try {
     if (!query || query.trim().length === 0) {
       return [];
     }
 
-    const response = await mapApi.autocomplete(query.trim(), limit, city);
+    const response = await mapApi.autocomplete(query.trim(), limit, city, origin);
     return response.suggestions || [];
   } catch (error: any) {
     throw new Error(error.message || "Failed to fetch address suggestions");
@@ -151,7 +152,8 @@ export const calculateFare = async (
   couponCode?: string,
   pickupCity?: string,
   dropCity?: string,
-  parcelType?: string
+  parcelType?: string,
+  serviceType?: "hyperlocal" | "intercity"
 ): Promise<{
   distanceInKm: number;
   baseFare: number;
@@ -172,7 +174,7 @@ export const calculateFare = async (
   };
 }> => {
   try {
-    return await mapApi.calculateFare(pickup, drop, weight, pickupPincode, dropPincode, couponCode, pickupCity, dropCity, parcelType);
+    return await mapApi.calculateFare(pickup, drop, weight, pickupPincode, dropPincode, couponCode, pickupCity, dropCity, parcelType, serviceType);
   } catch (error: any) {
     throw new Error(error.message || "Failed to calculate fare");
   }

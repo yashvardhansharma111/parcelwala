@@ -27,6 +27,7 @@ import {
   AddressSuggestion,
 } from "../services/addressService";
 import { Coords } from "../store/bookingDraftStore";
+import { getCurrentPlace } from "../hooks/useCurrentCity";
 
 export type City = {
   id: string;
@@ -97,7 +98,8 @@ const AddressFormInner = function AddressForm({
         }
         setLoadingSuggestions(true);
         try {
-          const result = await getAutocompleteSuggestions(query, 8, city);
+          const here = await getCurrentPlace();
+          const result = await getAutocompleteSuggestions(query, 8, city || here.city, here);
           setSuggestions(result);
           setShowSuggestions(true);
         } catch (error) {

@@ -107,7 +107,8 @@ export default function HyperlocalConfirmScreen() {
           appliedCode || undefined,
           pickup.city,
           drop.city,
-          parcelDetails.type
+          parcelDetails.type,
+          "hyperlocal"
         );
         setFare(result);
         // The server is the authority on whether a code is usable — a first-order

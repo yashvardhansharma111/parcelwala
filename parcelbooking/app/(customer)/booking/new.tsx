@@ -45,6 +45,7 @@ import {
   firstUnserviceable,
   unserviceableMessage,
 } from "../../../services/bookingGuards";
+import { getCurrentPlace } from "../../../hooks/useCurrentCity";
 
 // ─── 4-step labeled booking progress bar ──────────────────────────────────────
 const BOOKING_STEPS = [
@@ -263,7 +264,10 @@ function AddressSection({
       if (q.length < 3) { setSuggestions([]); return; }
       try {
         setSearching(true);
-        const res = await getAutocompleteSuggestions(q, 5);
+        // Was passing no city at all, so results came back in Google's raw
+        // nationwide order.
+        const here = await getCurrentPlace();
+        const res = await getAutocompleteSuggestions(q, 5, here.city, here);
         setSuggestions(res);
         setShowDropdown(res.length > 0);
       } catch {

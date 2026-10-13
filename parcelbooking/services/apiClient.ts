@@ -449,7 +449,9 @@ export const mapApi = {
   autocomplete: async (
     query: string,
     limit: number = 5,
-    city?: string
+    city?: string,
+    /** Customer's position, so nearby results rank first. */
+    origin?: { lat?: number; lon?: number }
   ): Promise<{
     suggestions: Array<{
       displayName: string;
@@ -470,8 +472,12 @@ export const mapApi = {
     const cityParam = city?.trim()
       ? `&city=${encodeURIComponent(city.trim())}`
       : "";
+    const originParam =
+      origin?.lat != null && origin?.lon != null
+        ? `&lat=${origin.lat}&lon=${origin.lon}`
+        : "";
     return await apiRequest(
-      `/map/autocomplete?q=${encodeURIComponent(query)}&limit=${limit}${cityParam}`,
+      `/map/autocomplete?q=${encodeURIComponent(query)}&limit=${limit}${cityParam}${originParam}`,
       {
         method: "GET",
       }
@@ -525,7 +531,11 @@ export const mapApi = {
     couponCode?: string,
     pickupCity?: string,
     dropCity?: string,
-    parcelType?: string
+    parcelType?: string,
+    /** Which product the customer chose. The server used to guess this by
+     *  comparing city names, which priced C2C runs between two differently
+     *  named places as intercity. */
+    serviceType?: "hyperlocal" | "intercity"
   ): Promise<{
     distanceInKm: number;
     baseFare: number;
@@ -557,6 +567,7 @@ export const mapApi = {
         pickupCity,
         dropCity,
         parcelType,
+        serviceType,
       }),
     });
   },

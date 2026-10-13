@@ -104,7 +104,8 @@ export default function ParcelPaymentScreen() {
           couponCode.trim() || undefined,
           pickup.city,
           drop.city,
-          parcelDetails.type
+          parcelDetails.type,
+          "intercity"
         );
         setFare(result);
       } catch (e) {
@@ -155,7 +156,8 @@ export default function ParcelPaymentScreen() {
         couponCode.trim(),
         pickup.city,
         drop.city,
-        parcelDetails.type
+        parcelDetails.type,
+        "intercity"
       );
       if (result.couponApplied) {
         setFare(result);
