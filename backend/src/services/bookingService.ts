@@ -443,17 +443,20 @@ export const createBooking = async (
     // passes everything through, so the check is inert until an admin defines one.
     const { isLocationServiceable } = await import("./serviceAreaService");
 
-    // The two services are checked against their own boundaries. A town that is
-    // an intercity endpoint is not therefore open for local deliveries, and a
-    // local boundary drawn tightly around one city must not block a long-haul
-    // leg that merely starts there.
+    // The two services are governed by different things.
+    //
+    // Local delivery is about ground a rider covers in one trip, so it is bound
+    // to a drawn boundary. Intercity is a leg between two towns — a pickup
+    // anywhere in Ratlam going anywhere in Jaora — so drawing a boundary around
+    // either end only invents a way to refuse an address on a leg that is open.
+    // Intercity is therefore decided by the route list alone.
     const svc: "hyperlocal" | "intercity" =
       bookingData.serviceType === "intercity" ? "intercity" : "hyperlocal";
 
     let pickupArea: Awaited<ReturnType<typeof isLocationServiceable>> | null = null;
     let dropArea: Awaited<ReturnType<typeof isLocationServiceable>> | null = null;
 
-    if (bookingData.pickup.lat != null && bookingData.pickup.lon != null) {
+    if (svc === "hyperlocal" && bookingData.pickup.lat != null && bookingData.pickup.lon != null) {
       pickupArea = await isLocationServiceable(
         bookingData.pickup.lat as number,
         bookingData.pickup.lon as number,
@@ -463,15 +466,13 @@ export const createBooking = async (
         throw createError(
           pickupArea.blockedBy
             ? `We're not available in ${pickupArea.blockedBy}. Please choose a different pickup location.`
-            : svc === "intercity"
-            ? "We don't run intercity from this pickup location yet. Please choose an address inside our service area."
             : "We're not available at this pickup location yet. Please choose an address inside our service area.",
           400
         );
       }
     }
 
-    if (bookingData.drop.lat != null && bookingData.drop.lon != null) {
+    if (svc === "hyperlocal" && bookingData.drop.lat != null && bookingData.drop.lon != null) {
       dropArea = await isLocationServiceable(
         bookingData.drop.lat as number,
         bookingData.drop.lon as number,
@@ -481,8 +482,6 @@ export const createBooking = async (
         throw createError(
           dropArea.blockedBy
             ? `We're not available in ${dropArea.blockedBy}. Please choose a different drop location.`
-            : svc === "intercity"
-            ? "We don't deliver intercity to this location yet. Please choose an address inside our service area."
             : "We're not available at this drop location yet. Please choose an address inside our service area.",
           400
         );
@@ -511,13 +510,6 @@ export const createBooking = async (
         400
       );
     }
-    if (bothMapped && svc === "intercity" && from === to) {
-      throw createError(
-        `Both addresses are in ${pickupArea!.city}. ` +
-          "Please book this as a local delivery instead.",
-        400
-      );
-    }
 
     // Intercity runs on routes an admin has opened, not on any two cities that
     // happen to be mapped. Ujjain to Indore being served says nothing about
@@ -526,9 +518,16 @@ export const createBooking = async (
     // Inert until the first route is created, so this cannot close down a
     // service that is already running before anyone has configured it.
     if (svc === "intercity") {
-      const routeFrom = pickupArea?.city || bookingData.pickup.city;
-      const routeTo = dropArea?.city || bookingData.drop.city;
+      const routeFrom = bookingData.pickup.city;
+      const routeTo = bookingData.drop.city;
       if (routeFrom && routeTo) {
+        const norm2 = (c: string) => c.trim().toLowerCase();
+        if (norm2(routeFrom) === norm2(routeTo)) {
+          throw createError(
+            `Both addresses are in ${routeFrom}. Please book this as a local delivery instead.`,
+            400
+          );
+        }
         const { getAllCityRoutes, getCityRoute } = await import("./cityService");
         const configured = await getAllCityRoutes();
         if (configured.length > 0) {

@@ -452,12 +452,17 @@ export const checkServiceability = async (
     if (typeof lat !== "number" || typeof lon !== "number") {
       throw createError("lat and lon are required", 400);
     }
+    // Intercity is not bounded by geometry — it runs on open city routes, and
+    // the pair is only known once both addresses are chosen. Checking a single
+    // intercity address against a drawn boundary would reject a pickup on a leg
+    // that is perfectly open.
+    if (serviceType === "intercity") {
+      res.json({ success: true, data: { serviceable: true, unconfigured: true } });
+      return;
+    }
+
     const { isLocationServiceable } = await import("../services/serviceAreaService");
-    // Checked against the boundaries for the service being booked. Without this
-    // the address picker would clear an address that booking then rejects.
-    const svc =
-      serviceType === "intercity" || serviceType === "hyperlocal" ? serviceType : undefined;
-    const result = await isLocationServiceable(lat, lon, svc);
+    const result = await isLocationServiceable(lat, lon, "hyperlocal");
     res.json({ success: true, data: result });
   } catch (error: any) {
     next(error);
