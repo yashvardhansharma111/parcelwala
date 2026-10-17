@@ -668,6 +668,22 @@ export const digilockerCallback = async (req: Request, res: Response, next: Next
       );
     }
 
+    // DigiLocker sent the authorization code here, because we asked it to.
+    // The provider cannot exchange a code it has never seen, so forward it
+    // before asking for the result — without this, every record stayed PENDING.
+    const code = req.query.code || req.query.authCode || req.query.auth_code;
+    if (code) {
+      const rider = await riderService.getRiderById(riderId);
+      const { submitDigilockerCode } = await import("../services/cgpeyService");
+      await submitDigilockerCode({
+        ...req.query,
+        code: String(code),
+        recordId: (rider as any)?.digilockerRequestId,
+      });
+    } else {
+      console.warn(`[kyc] callback carried no authorization code — query=${JSON.stringify(req.query)}`);
+    }
+
     const result = await riderService.reconcileDigilocker(riderId);
 
     if (result.verified) {

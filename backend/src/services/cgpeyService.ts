@@ -333,3 +333,34 @@ export const fetchDigilockerStatus = async (
     pincode: d?.pincode || undefined,
   };
 };
+
+/**
+ * Hand DigiLocker's authorization code back to the provider.
+ *
+ * The OAuth round trip has three legs, and we were only doing two. `initiate`
+ * returns a DigiLocker URL; the rider consents; DigiLocker then redirects to
+ * whatever `redirectUrl` was given, carrying an authorization code. CGPEY's own
+ * example points that at its portal, because something has to POST the code to
+ * `/api/v1/digilocker/callback` before `complete` has anything to exchange.
+ *
+ * We pointed it at ourselves and never forwarded the code, so every record sat
+ * at PENDING for good while the rider was told to try again.
+ *
+ * Everything the redirect carried is forwarded as-is. The provider documents
+ * this endpoint but not its field names, so sending the lot is more likely to
+ * match than guessing one, and the response is logged either way.
+ */
+export const submitDigilockerCode = async (
+  params: Record<string, unknown>
+): Promise<{ ok: boolean; detail: string }> => {
+  try {
+    const data = await cgpeyPost("/api/v1/digilocker/callback", params);
+    const detail = JSON.stringify(data).slice(0, 300);
+    console.log(`[cgpey] digilocker/callback accepted the code — ${detail}`);
+    return { ok: true, detail };
+  } catch (err: any) {
+    const detail = err?.message || String(err);
+    console.error(`[cgpey] digilocker/callback rejected the code — ${detail}`);
+    return { ok: false, detail };
+  }
+};
