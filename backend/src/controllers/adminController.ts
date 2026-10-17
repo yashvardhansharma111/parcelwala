@@ -447,9 +447,16 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
       ? polygonCentroid(polygon)
       : { lat: Number(lat), lon: Number(lon) };
 
+    // "both" keeps the old behaviour for anything that does not say otherwise.
+    const allowedTypes = ["hyperlocal", "intercity", "both"];
+    const svc = allowedTypes.includes(String(req.body.serviceType))
+      ? (String(req.body.serviceType) as "hyperlocal" | "intercity" | "both")
+      : "both";
+
     const area = await createArea({
       name: String(name).trim(),
       city: city ? String(city).trim() : undefined,
+      serviceType: svc,
       type: isPolygon ? "polygon" : "circle",
       lat: centre.lat,
       lon: centre.lon,
@@ -466,10 +473,13 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
 export const updateServiceArea = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, city, lat, lon, radiusKm, isActive } = req.body;
+    const { name, city, lat, lon, radiusKm, isActive, serviceType } = req.body;
     const updates: any = {};
     if (name != null) updates.name = String(name).trim();
     if (city != null) updates.city = String(city).trim();
+    if (["hyperlocal", "intercity", "both"].includes(String(serviceType))) {
+      updates.serviceType = String(serviceType);
+    }
     if (lat != null) updates.lat = Number(lat);
     if (lon != null) updates.lon = Number(lon);
     if (radiusKm != null) updates.radiusKm = Number(radiusKm);

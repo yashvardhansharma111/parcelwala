@@ -419,12 +419,16 @@ export const checkServiceability = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { lat, lon } = req.body;
+    const { lat, lon, serviceType } = req.body;
     if (typeof lat !== "number" || typeof lon !== "number") {
       throw createError("lat and lon are required", 400);
     }
     const { isLocationServiceable } = await import("../services/serviceAreaService");
-    const result = await isLocationServiceable(lat, lon);
+    // Checked against the boundaries for the service being booked. Without this
+    // the address picker would clear an address that booking then rejects.
+    const svc =
+      serviceType === "intercity" || serviceType === "hyperlocal" ? serviceType : undefined;
+    const result = await isLocationServiceable(lat, lon, svc);
     res.json({ success: true, data: result });
   } catch (error: any) {
     next(error);

@@ -45,6 +45,28 @@ export interface Rider {
   dlVerified?: boolean;
   dlName?: string;
   dlValidUpto?: string;
+  /**
+   * The rest of what the licence check returned.
+   *
+   * All of this was already being written to Firestore and then dropped here,
+   * so an admin reviewing a rider saw a verified tick and nothing to check it
+   * against. Vehicle class is the one that decides approvals: a rider registered
+   * on an Auto whose licence only covers MCWG should not be approved.
+   */
+  dob?: string;
+  dlIssueDate?: string;
+  dlStatus?: string;
+  dlVehicleClasses?: string[];
+  dlRtoState?: string;
+  dlRtoAuthority?: string;
+  dlAddress?: string;
+  dlVerifiedAt?: Date;
+  panVerifiedAt?: Date;
+  aadhaarDob?: string;
+  aadhaarAddress?: string;
+  aadhaarVerifiedAt?: Date;
+  kycReviewedAt?: Date;
+  kycRejectionReason?: string;
   aadhaarVerified?: boolean;
   /** Provider's state for an unfinished DigiLocker, so admin can see why. */
   digilockerStatus?: string;
@@ -106,6 +128,20 @@ const mapRider = (userId: string, data: any): Rider => ({
   dlVerified: data.dlVerified === true,
   dlName: data.dlName,
   dlValidUpto: data.dlValidUpto,
+  dob: data.dob,
+  dlIssueDate: data.dlIssueDate,
+  dlStatus: data.dlStatus,
+  dlVehicleClasses: data.dlVehicleClasses,
+  dlRtoState: data.dlRtoState,
+  dlRtoAuthority: data.dlRtoAuthority,
+  dlAddress: data.dlAddress,
+  dlVerifiedAt: data.dlVerifiedAt?.toDate?.() || data.dlVerifiedAt,
+  panVerifiedAt: data.panVerifiedAt?.toDate?.() || data.panVerifiedAt,
+  aadhaarDob: data.aadhaarDob,
+  aadhaarAddress: data.aadhaarAddress,
+  aadhaarVerifiedAt: data.aadhaarVerifiedAt?.toDate?.() || data.aadhaarVerifiedAt,
+  kycReviewedAt: data.kycReviewedAt?.toDate?.() || data.kycReviewedAt,
+  kycRejectionReason: data.kycRejectionReason,
   aadhaarVerified: data.aadhaarVerified === true,
   digilockerStatus: data.digilockerStatus,
   aadhaarName: data.aadhaarName,

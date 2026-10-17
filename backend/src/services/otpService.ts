@@ -194,21 +194,52 @@ export const sendOTP = async (phoneNumber: string): Promise<void> => {
         timeout: 10000, // 10 second timeout
       });
 
-      console.log(`✅ Renflair API Response Status: ${response.status}`);
-      console.log(`✅ Renflair API Response Data:`, response.data);
-      console.log("=".repeat(60));
-      console.log(`✅ OTP sent successfully to ${normalizedPhone}`);
-      console.log("=".repeat(60));
+      console.log(`Renflair HTTP status: ${response.status}`);
+      console.log(`Renflair response:`, response.data);
 
-      // Renflair API returns success message in response
-      if (response.data && typeof response.data === "string") {
-        const responseText = response.data.toLowerCase();
-        if (responseText.includes("error") || responseText.includes("failed")) {
-          console.error("❌ Renflair API returned error:", response.data);
-          throw createError("Failed to send OTP. Please try again.", 500);
-        }
+      // Renflair answers with JSON — {"status":"SUCCESS"} or
+      // {"status":"FAILED","message":"..."} — and axios parses it, so
+      // response.data is an object. The old check only looked inside a *string*
+      // response, so it never ran at all: a FAILED send was logged as
+      // "OTP sent successfully" and the app told the rider to check their phone
+      // for a message that was never going to arrive.
+      //
+      // HTTP 200 means Renflair received the request, not that it sent anything.
+      const body: any = response.data;
+      const status = String(
+        (typeof body === "object" && body !== null ? body.status : body) ?? ""
+      ).toUpperCase();
+      const providerMessage =
+        (typeof body === "object" && body !== null ? body.message : undefined) ||
+        (typeof body === "string" ? body : "") ||
+        "no message";
+
+      if (status && status !== "SUCCESS") {
+        console.error(
+          `❌ Renflair refused to send to ${normalizedPhone} — status=${status} message=${providerMessage}`
+        );
+        // Surfaced verbatim: "insufficient balance" and "invalid number" need
+        // completely different fixes, and a generic failure hides which it is.
+        throw createError(`Could not send OTP: ${providerMessage}`, 502);
       }
+
+      if (!status) {
+        // Unrecognised shape — treated as sent, but said out loud so a provider
+        // change does not go unnoticed.
+        console.warn(
+          `⚠️  Renflair response had no status field; assuming sent. Body: ${JSON.stringify(body)}`
+        );
+      }
+
+      console.log(`✅ OTP accepted by Renflair for ${normalizedPhone}`);
+      console.log("=".repeat(60));
     } catch (smsError: any) {
+      // Our own "the provider refused, and here is what it said" error is thrown
+      // from inside this try. Without this it fell into the handler below and
+      // came back out as the generic "Failed to send OTP", which is exactly the
+      // message that makes this impossible to diagnose from the app.
+      if (smsError?.isOperational) throw smsError;
+
       console.error("❌ Error sending SMS via Renflair API:", smsError);
       
       // Log OTP to console as fallback (so user can still test)
@@ -236,8 +267,12 @@ export const sendOTP = async (phoneNumber: string): Promise<void> => {
       throw createError("Failed to send OTP. Please try again.", 500);
     }
   } catch (error: any) {
+    // Already a deliberate, explained failure — pass it through rather than
+    // flattening it into something that says nothing.
+    if (error?.isOperational) throw error;
+
     console.error("Error sending OTP:", error);
-    
+
     // Handle specific error cases
     if (error.response?.data) {
       console.error("Renflair API Error Response:", error.response.data);

@@ -21,6 +21,17 @@ export interface ServiceArea {
   id: string;
   name: string;
   city?: string;
+  /**
+   * Which service this boundary governs.
+   *
+   * The two are different businesses drawn on the same map. Hyperlocal needs a
+   * tight boundary because a rider covers it on one trip; intercity only needs
+   * to know which towns are endpoints. One shared boundary meant widening the
+   * map for an intercity route also opened hyperlocal to it.
+   *
+   * "both" is the default so areas drawn before this behave exactly as before.
+   */
+  serviceType?: "hyperlocal" | "intercity" | "both";
   /** "circle" (lat/lon/radiusKm) or "polygon" (drawn boundary). */
   type?: "circle" | "polygon";
   /** Circle centre. Also used as the map focus for a polygon. */
@@ -81,6 +92,7 @@ export const getAllServiceAreas = async (): Promise<ServiceArea[]> => {
 export type ServiceAreaInput = {
   name: string;
   city?: string;
+  serviceType?: "hyperlocal" | "intercity" | "both";
   type?: "circle" | "polygon";
   lat: number;
   lon: number;
@@ -98,6 +110,7 @@ export const createServiceArea = async (
   const ref = await db.collection("serviceAreas").add({
     name: input.name,
     city: input.city || null,
+    serviceType: input.serviceType || "both",
     type,
     // A polygon still stores lat/lon so the map has somewhere to open, and so a
     // client that has not learnt about polygons yet has a usable centre.
@@ -124,7 +137,15 @@ export const updateServiceArea = async (
   updates: Partial<
     Pick<
       ServiceArea,
-      "name" | "city" | "type" | "lat" | "lon" | "radiusKm" | "polygon" | "isActive"
+      | "name"
+      | "city"
+      | "serviceType"
+      | "type"
+      | "lat"
+      | "lon"
+      | "radiusKm"
+      | "polygon"
+      | "isActive"
     >
   >
 ): Promise<void> => {
@@ -142,6 +163,8 @@ export type ServiceabilityResult = {
   serviceable: boolean;
   /** Name of the matched service area, when serviceable. */
   areaName?: string;
+  /** City the matched area belongs to — hyperlocal requires both ends to agree. */
+  city?: string;
   /** Set when a restricted zone inside a service area blocked the point. */
   blockedBy?: string;
   /** True when no boundaries are configured, so nothing was actually checked. */
@@ -154,7 +177,8 @@ export type ServiceabilityResult = {
  */
 export const isLocationServiceable = async (
   lat: number,
-  lon: number
+  lon: number,
+  serviceType?: "hyperlocal" | "intercity"
 ): Promise<ServiceabilityResult> => {
   if (typeof lat !== "number" || typeof lon !== "number" ||
       !Number.isFinite(lat) || !Number.isFinite(lon)) {
@@ -166,11 +190,25 @@ export const isLocationServiceable = async (
   // Nothing configured yet — the feature is effectively off.
   if (snap.empty) return { serviceable: true, unconfigured: true };
 
+  // Only the boundaries that govern this service. An area left as "both", which
+  // is every area drawn before service types existed, still governs both.
+  const relevant = snap.docs.filter((doc) => {
+    if (!serviceType) return true;
+    const t = (doc.data() as ServiceArea).serviceType || "both";
+    return t === "both" || t === serviceType;
+  });
+
+  // No boundary drawn for this service yet — same reasoning as none at all,
+  // rather than refusing every address the moment one service gets its own map.
+  if (relevant.length === 0) return { serviceable: true, unconfigured: true };
+
   let matched: string | undefined;
-  for (const doc of snap.docs) {
+  let matchedCity: string | undefined;
+  for (const doc of relevant) {
     const area = doc.data() as ServiceArea;
     if (isPointInArea({ lat, lon }, area)) {
       matched = area.name;
+      matchedCity = area.city || undefined;
       break;
     }
   }
@@ -184,5 +222,5 @@ export const isLocationServiceable = async (
     return { serviceable: false, blockedBy: restricted.areaName };
   }
 
-  return { serviceable: true, areaName: matched };
+  return { serviceable: true, areaName: matched, city: matchedCity };
 };

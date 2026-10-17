@@ -443,15 +443,28 @@ export const createBooking = async (
     // passes everything through, so the check is inert until an admin defines one.
     const { isLocationServiceable } = await import("./serviceAreaService");
 
+    // The two services are checked against their own boundaries. A town that is
+    // an intercity endpoint is not therefore open for local deliveries, and a
+    // local boundary drawn tightly around one city must not block a long-haul
+    // leg that merely starts there.
+    const svc: "hyperlocal" | "intercity" =
+      bookingData.serviceType === "intercity" ? "intercity" : "hyperlocal";
+
+    let pickupArea: Awaited<ReturnType<typeof isLocationServiceable>> | null = null;
+    let dropArea: Awaited<ReturnType<typeof isLocationServiceable>> | null = null;
+
     if (bookingData.pickup.lat != null && bookingData.pickup.lon != null) {
-      const check = await isLocationServiceable(
+      pickupArea = await isLocationServiceable(
         bookingData.pickup.lat as number,
-        bookingData.pickup.lon as number
+        bookingData.pickup.lon as number,
+        svc
       );
-      if (!check.serviceable) {
+      if (!pickupArea.serviceable) {
         throw createError(
-          check.blockedBy
-            ? `We're not available in ${check.blockedBy}. Please choose a different pickup location.`
+          pickupArea.blockedBy
+            ? `We're not available in ${pickupArea.blockedBy}. Please choose a different pickup location.`
+            : svc === "intercity"
+            ? "We don't run intercity from this pickup location yet. Please choose an address inside our service area."
             : "We're not available at this pickup location yet. Please choose an address inside our service area.",
           400
         );
@@ -459,18 +472,51 @@ export const createBooking = async (
     }
 
     if (bookingData.drop.lat != null && bookingData.drop.lon != null) {
-      const check = await isLocationServiceable(
+      dropArea = await isLocationServiceable(
         bookingData.drop.lat as number,
-        bookingData.drop.lon as number
+        bookingData.drop.lon as number,
+        svc
       );
-      if (!check.serviceable) {
+      if (!dropArea.serviceable) {
         throw createError(
-          check.blockedBy
-            ? `We're not available in ${check.blockedBy}. Please choose a different drop location.`
+          dropArea.blockedBy
+            ? `We're not available in ${dropArea.blockedBy}. Please choose a different drop location.`
+            : svc === "intercity"
+            ? "We don't deliver intercity to this location yet. Please choose an address inside our service area."
             : "We're not available at this drop location yet. Please choose an address inside our service area.",
           400
         );
       }
+    }
+
+    // Both ends were inside *some* boundary — but the right pair of boundaries
+    // matters. Without this a local order could be booked across two cities and
+    // priced as a local trip, which is how a rider ends up sent 100 km for a
+    // short-trip fare.
+    const norm = (c?: string) => (c || "").trim().toLowerCase();
+    const from = norm(pickupArea?.city);
+    const to = norm(dropArea?.city);
+    const bothMapped =
+      pickupArea?.serviceable &&
+      dropArea?.serviceable &&
+      !pickupArea.unconfigured &&
+      !dropArea.unconfigured &&
+      from &&
+      to;
+
+    if (bothMapped && svc === "hyperlocal" && from !== to) {
+      throw createError(
+        `Pickup is in ${pickupArea!.city} and drop is in ${dropArea!.city}. ` +
+          "Local delivery works within one city — please book this as an intercity delivery.",
+        400
+      );
+    }
+    if (bothMapped && svc === "intercity" && from === to) {
+      throw createError(
+        `Both addresses are in ${pickupArea!.city}. ` +
+          "Please book this as a local delivery instead.",
+        400
+      );
     }
 
     const trackingNumber = await generateTrackingNumber();
