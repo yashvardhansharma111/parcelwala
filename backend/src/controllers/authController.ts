@@ -175,7 +175,15 @@ export const verifyOtp = async (
     // Store refresh token in Firestore
     await updateRefreshToken(user.id, refreshToken);
 
-    // Return user data and tokens
+    // Whether this account can use the rider app, which is not the same question
+    // as what its primary role is. An admin who also signed up as a rider has
+    // role "admin" and a rider profile, and judging on role alone locked that
+    // account out of both doors: the rider app refused it as "not a rider",
+    // and registration refused it as already registered.
+    const { db } = await import("../config/firebase");
+    const riderDoc = await db.collection("riders").doc(user.id).get();
+    const isRider = riderDoc.exists;
+
     res.status(200).json({
       success: true,
       data: {
@@ -184,6 +192,7 @@ export const verifyOtp = async (
           phoneNumber: user.phoneNumber,
           name: user.name,
           role: user.role,
+          isRider,
           createdAt: user.createdAt,
           updatedAt: user.updatedAt,
         },
@@ -309,7 +318,13 @@ export const riderLoginSendOtp = async (req: Request, res: Response, next: NextF
     }
 
     const existing = await getUserByPhoneNumber(normalized);
-    if (!existing || existing.role !== "rider") {
+    // A rider profile is what makes someone a rider here, not the primary role
+    // on the user record — see the note in verifyOtp.
+    const hasRiderProfile = existing
+      ? (await db.collection("riders").doc(existing.id).get()).exists
+      : false;
+
+    if (!existing || (existing.role !== "rider" && !hasRiderProfile)) {
       return res.status(200).json({
         success: true,
         data: { requiresRegistration: true },

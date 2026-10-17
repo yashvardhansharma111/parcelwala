@@ -626,9 +626,46 @@ const kycPage = (title: string, body: string, color: string) =>
  */
 export const digilockerCallback = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const riderId = String(req.query.riderId || "");
+    // Logged in full because the provider decides what comes back here. Our
+    // riderId is on the redirect URL we handed over, but it only survives if
+    // the provider preserves the query string — and when it does not, this is
+    // the only record of what it sent instead.
+    console.log(`[kyc] digilocker callback query: ${JSON.stringify(req.query)}`);
+
+    let riderId = String(req.query.riderId || "");
+
+    // Fall back to the record itself. Every initiation stores its recordId on
+    // the rider, so a callback carrying one identifies the rider without our
+    // query parameter surviving the round trip.
     if (!riderId) {
-      return res.send(kycPage("Something went wrong", "Please return to the app and try again.", "#B45309"));
+      const recordId = String(
+        req.query.recordId || req.query.record_id || req.query.state || ""
+      );
+      if (recordId) {
+        const { db } = await import("../config/firebase");
+        const match = await db
+          .collection("riders")
+          .where("digilockerRequestId", "==", recordId)
+          .limit(1)
+          .get();
+        if (!match.empty) {
+          riderId = match.docs[0].id;
+          console.log(`[kyc] resolved rider ${riderId} from recordId ${recordId}`);
+        }
+      }
+    }
+
+    if (!riderId) {
+      // Not an error the rider can act on, and not necessarily a failure: the
+      // app checks the real status itself when they come back.
+      console.warn(`[kyc] callback could not identify a rider — query=${JSON.stringify(req.query)}`);
+      return res.send(
+        kycPage(
+          "Almost done",
+          "Please return to the ParcelWalah app — it will confirm your Aadhaar automatically.",
+          "#B45309"
+        )
+      );
     }
 
     const result = await riderService.reconcileDigilocker(riderId);

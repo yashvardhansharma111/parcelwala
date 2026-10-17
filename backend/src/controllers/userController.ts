@@ -31,10 +31,17 @@ export const getProfile = async (
     // Remove sensitive data
     const { refreshToken, ...userData } = user;
 
+    // Carried alongside the role so the rider app can tell, on every launch,
+    // whether this account has a rider profile. Without it the app re-checks
+    // the role, finds "admin" on an account that is also a rider, and signs
+    // them out again the moment they get in.
+    const { db } = await import("../config/firebase");
+    const isRider = (await db.collection("riders").doc(user.id).get()).exists;
+
     res.status(200).json({
       success: true,
       data: {
-        user: userData,
+        user: { ...userData, isRider },
       },
     });
   } catch (error: any) {

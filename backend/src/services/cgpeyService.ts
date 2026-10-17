@@ -239,14 +239,16 @@ export const initiateDigilocker = async (
   // are kept as fallbacks rather than betting on one.
   const url =
     result.authUrl || result.url || result.redirectUrl || result.redirect_url;
-  // The live response carries recordId/publicId, not requestId — keep the older
-  // spellings as fallbacks so a provider change doesn't silently store nothing.
+  // recordId first, deliberately. The response envelope also carries a
+  // `requestId` like "REQ_1791262947431_k0hzgc55x", which is a trace id for the
+  // HTTP call, not a handle on the DigiLocker record — storing that left a rider
+  // whose verification could never be looked up again.
   const requestId =
-    result.requestId ||
-    result.request_id ||
     result.recordId ||
     result.publicId ||
-    data.requestId;
+    result.record_id ||
+    result.requestId ||
+    result.request_id;
 
   if (!url) {
     console.error(

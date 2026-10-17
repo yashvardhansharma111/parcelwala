@@ -729,6 +729,14 @@ export const reconcileDigilocker = async (
   const { fetchDigilockerStatus } = await import("./cgpeyService");
   const result = await fetchDigilockerStatus(recordId);
 
+  // The provider's own words, because "PENDING" alone does not say whether the
+  // rider abandoned the consent, the record expired, or we are asking about the
+  // wrong identifier entirely.
+  console.log(
+    `[kyc] ${riderId} record=${recordId} -> status=${result.status ?? "?"} ` +
+      `verified=${result.verified}${result.reason ? ` reason="${result.reason}"` : ""}`
+  );
+
   if (!result.verified) {
     // Recorded so the admin portal can say *why* it is not done, rather than
     // leaving a blank that looks identical to "never attempted".
