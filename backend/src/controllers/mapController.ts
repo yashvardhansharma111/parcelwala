@@ -202,14 +202,43 @@ const GST_RATE = 0.18;
 const calcIntercityFare = async (
   weightInKg: number,
   parcelType?: string,
-  city?: string
-): Promise<{ baseFare: number; gst: number; totalFare: number; isIntercity: true }> => {
+  city?: string,
+  dropCity?: string
+): Promise<{
+  baseFare: number;
+  gst: number;
+  totalFare: number;
+  isIntercity: true;
+  route?: string;
+}> => {
   const { resolvePricing } = await import("../services/pricingService");
   const { pricing } = await resolvePricing(city);
 
   const type = (parcelType || "").toLowerCase();
   const isDoc = type === "document" || type === "lifafa";
 
+  // A route priced for this specific pair wins. Ujjain to Indore and Ujjain to
+  // Jabalpur are not the same journey, and one flat intercity band charged the
+  // same for both. The route table existed and was written to by an admin
+  // endpoint, but nothing ever read it, so those fares were never applied.
+  if (!isDoc && city && dropCity) {
+    const { getCityRoute } = await import("../services/cityService");
+    const route = await getCityRoute(city, dropCity);
+    if (route) {
+      const baseFare = weightInKg <= 3 ? route.baseFare : route.heavyFare;
+      const gst = Math.round((baseFare * (route.gstPercent || 0)) / 100);
+      return {
+        baseFare,
+        gst,
+        totalFare: baseFare + gst,
+        isIntercity: true,
+        route: `${route.fromCity} - ${route.toCity}`,
+      };
+    }
+  }
+
+  // No route priced for this pair — the city's intercity band, then the global
+  // one. Documents always price from the card: a route carries no document rate.
   const baseFare = isDoc
     ? pricing.intercityDocFare
     : weightInKg <= 3
@@ -267,7 +296,7 @@ export const calculateBookingFare = async (
           );
 
     if (isIntercity) {
-      const intercity = await calcIntercityFare(weight, parcelType, pickupCity);
+      const intercity = await calcIntercityFare(weight, parcelType, pickupCity, dropCity);
       let finalFare = intercity.totalFare;
       let discountAmount = 0;
       let couponApplied = undefined;

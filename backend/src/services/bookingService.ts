@@ -519,6 +519,30 @@ export const createBooking = async (
       );
     }
 
+    // Intercity runs on routes an admin has opened, not on any two cities that
+    // happen to be mapped. Ujjain to Indore being served says nothing about
+    // Ujjain to Jabalpur — there may be no vehicle on that leg at all.
+    //
+    // Inert until the first route is created, so this cannot close down a
+    // service that is already running before anyone has configured it.
+    if (svc === "intercity") {
+      const routeFrom = pickupArea?.city || bookingData.pickup.city;
+      const routeTo = dropArea?.city || bookingData.drop.city;
+      if (routeFrom && routeTo) {
+        const { getAllCityRoutes, getCityRoute } = await import("./cityService");
+        const configured = await getAllCityRoutes();
+        if (configured.length > 0) {
+          const route = await getCityRoute(routeFrom, routeTo);
+          if (!route) {
+            throw createError(
+              `We don't run intercity between ${routeFrom} and ${routeTo} yet.`,
+              400
+            );
+          }
+        }
+      }
+    }
+
     const trackingNumber = await generateTrackingNumber();
     const now = new Date();
 

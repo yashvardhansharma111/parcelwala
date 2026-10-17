@@ -363,12 +363,21 @@ export const getCityRoute = async (
 /**
  * Get all city routes
  */
-export const getAllCityRoutes = async (): Promise<CityRoute[]> => {
+/**
+ * Every route, or only the open ones.
+ *
+ * Deleting a route only flips isActive, so an active-only listing hid it from
+ * the admin for good — removed by mistake meant gone, with no way to put it
+ * back. Booking still asks for active routes only.
+ */
+export const getAllCityRoutes = async (
+  includeInactive = false
+): Promise<CityRoute[]> => {
   try {
-    const snapshot = await db
-      .collection("city_routes")
-      .where("isActive", "==", true)
-      .get();
+    const col = db.collection("city_routes");
+    const snapshot = includeInactive
+      ? await col.get()
+      : await col.where("isActive", "==", true).get();
 
     return snapshot.docs.map((doc) => {
       const data = doc.data();

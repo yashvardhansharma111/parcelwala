@@ -380,7 +380,11 @@ export const getAllCityRoutes = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const routes = await cityService.getAllCityRoutes();
+    // The admin panel asks for everything so a closed route can be reopened;
+    // the apps ask for the open ones.
+    const routes = await cityService.getAllCityRoutes(
+      String(req.query.includeInactive) === "true"
+    );
 
     res.json({
       success: true,
