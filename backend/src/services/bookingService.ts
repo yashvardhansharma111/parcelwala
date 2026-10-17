@@ -518,26 +518,47 @@ export const createBooking = async (
     // Inert until the first route is created, so this cannot close down a
     // service that is already running before anyone has configured it.
     if (svc === "intercity") {
-      const routeFrom = bookingData.pickup.city;
-      const routeTo = bookingData.drop.city;
-      if (routeFrom && routeTo) {
-        const norm2 = (c: string) => c.trim().toLowerCase();
-        if (norm2(routeFrom) === norm2(routeTo)) {
+      const { getAllCityRoutes, getCityRoute, resolveConfiguredCity } = await import(
+        "./cityService"
+      );
+      const configured = await getAllCityRoutes();
+
+      // Inert until the first route is opened.
+      if (configured.length > 0) {
+        // An address's city label is whatever Google had — "Ujjain Division",
+        // a village name, sometimes the state. Resolve it to a city an admin
+        // actually configured before comparing, or the same route matches some
+        // of its own addresses and refuses the rest.
+        const rawFrom = bookingData.pickup.city;
+        const rawTo = bookingData.drop.city;
+        const routeFrom = await resolveConfiguredCity(rawFrom);
+        const routeTo = await resolveConfiguredCity(rawTo);
+
+        if (!routeFrom || !routeTo) {
+          const unknown = !routeFrom ? rawFrom : rawTo;
+          console.log(
+            `[Booking] intercity refused — "${unknown}" is not a configured city ` +
+              `(pickup="${rawFrom}" drop="${rawTo}")`
+          );
+          throw createError(
+            `We don't run intercity to ${unknown || "this location"} yet.`,
+            400
+          );
+        }
+
+        if (routeFrom.toLowerCase() === routeTo.toLowerCase()) {
           throw createError(
             `Both addresses are in ${routeFrom}. Please book this as a local delivery instead.`,
             400
           );
         }
-        const { getAllCityRoutes, getCityRoute } = await import("./cityService");
-        const configured = await getAllCityRoutes();
-        if (configured.length > 0) {
-          const route = await getCityRoute(routeFrom, routeTo);
-          if (!route) {
-            throw createError(
-              `We don't run intercity between ${routeFrom} and ${routeTo} yet.`,
-              400
-            );
-          }
+
+        const route = await getCityRoute(routeFrom, routeTo);
+        if (!route) {
+          throw createError(
+            `We don't run intercity between ${routeFrom} and ${routeTo} yet.`,
+            400
+          );
         }
       }
     }

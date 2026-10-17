@@ -307,9 +307,12 @@ export const getCityRoute = async (
   toCity: string
 ): Promise<CityRoute | null> => {
   try {
-    // Normalize city names (case-insensitive, trimmed)
-    const fromCityNorm = fromCity.trim().toLowerCase();
-    const toCityNorm = toCity.trim().toLowerCase();
+    // Compared with administrative suffixes stripped, so "Ujjain Division" and
+    // "Ujjain" are the same place. They arrive as different strings from Google
+    // depending on the address, and a plain comparison matched one and refused
+    // the other on the very same route.
+    const fromCityNorm = normalizeCityLabel(fromCity);
+    const toCityNorm = normalizeCityLabel(toCity);
 
     // Get all active routes and filter in memory for case-insensitive matching
     // This is necessary because Firestore queries are case-sensitive
@@ -325,8 +328,8 @@ export const getCityRoute = async (
     // Find matching route (case-insensitive, bidirectional)
     for (const doc of snapshot.docs) {
       const data = doc.data();
-      const storedFromCity = (data.fromCity || "").trim().toLowerCase();
-      const storedToCity = (data.toCity || "").trim().toLowerCase();
+      const storedFromCity = normalizeCityLabel(data.fromCity);
+      const storedToCity = normalizeCityLabel(data.toCity);
 
       // Check both directions
       if (
@@ -414,3 +417,50 @@ export const deleteCityRoute = async (routeId: string): Promise<void> => {
   }
 };
 
+
+/**
+ * Strip an address's city label down to something comparable.
+ *
+ * Google returns whichever administrative level it happens to hold, so the same
+ * place arrives as "Ujjain", "Ujjain Division" or "Ujjain District" depending on
+ * the address. Comparing those as plain strings meant a route opened for Ujjain
+ * matched some of its own addresses and refused the rest, which reads from the
+ * outside as the route not working at all.
+ */
+const normalizeCityLabel = (raw?: string): string =>
+  String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\b(division|district|tehsil|taluk|taluka|mandal|city|municipal|corporation)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/**
+ * Map an address's city label onto a city an admin has actually configured.
+ *
+ * Returns the configured spelling, so everything downstream compares like with
+ * like, or null when the label matches nothing we serve.
+ */
+export const resolveConfiguredCity = async (raw?: string): Promise<string | null> => {
+  const label = normalizeCityLabel(raw);
+  if (!label) return null;
+
+  const snapshot = await db.collection("cities").get();
+  const configured = snapshot.docs
+    .map((d) => String((d.data() as any).name || ""))
+    .filter(Boolean)
+    .map((name) => ({ name, norm: normalizeCityLabel(name) }))
+    .filter((c) => c.norm);
+
+  const exact = configured.find((c) => c.norm === label);
+  if (exact) return exact.name;
+
+  // "Ujjain Division" once the suffix is gone is just "ujjain", but a village
+  // label can still carry its city inside it. Whole words only — a substring
+  // test would let "Jaorakhurd" pass as "Jaora".
+  const words = new Set(label.split(" "));
+  const contained = configured.find((c) =>
+    c.norm.split(" ").every((w) => words.has(w))
+  );
+  return contained ? contained.name : null;
+};
