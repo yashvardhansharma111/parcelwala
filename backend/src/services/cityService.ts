@@ -252,7 +252,7 @@ export const upsertCityRoute = async (routeData: {
       toCity,
       baseFare: routeData.baseFare,
       heavyFare: routeData.heavyFare,
-      gstPercent: routeData.gstPercent || 18,
+      gstPercent: routeData.gstPercent ?? 18,
       isActive: true,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
@@ -269,7 +269,7 @@ export const upsertCityRoute = async (routeData: {
         toCity,
         baseFare: routeData.baseFare,
         heavyFare: routeData.heavyFare,
-        gstPercent: routeData.gstPercent || 18,
+        gstPercent: routeData.gstPercent ?? 18,
         isActive: true,
         createdAt: now,
         updatedAt: now,
