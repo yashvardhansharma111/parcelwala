@@ -425,8 +425,24 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
     );
 
     const isPolygon = type === "polygon";
+    const isHexes = type === "hexes";
 
-    if (isPolygon) {
+    if (isHexes) {
+      // Each cell is a ring in its own right; an area with none selected would
+      // silently match nothing.
+      if (!Array.isArray(req.body.cells) || req.body.cells.length === 0) {
+        throw createError("Select at least one cell", 400);
+      }
+      const badCell = req.body.cells.find(
+        (cell: any) =>
+          !Array.isArray(cell?.points) ||
+          cell.points.length < 3 ||
+          cell.points.some(
+            (p: any) => typeof p?.lat !== "number" || typeof p?.lon !== "number"
+          )
+      );
+      if (badCell) throw createError("Each cell needs at least 3 numeric points", 400);
+    } else if (isPolygon) {
       // Three vertices is the minimum that encloses any area at all; fewer is a
       // line and would silently match nothing.
       if (!Array.isArray(polygon) || polygon.length < 3) {
@@ -443,7 +459,13 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
       }
     }
 
-    const centre = isPolygon
+    // Hex areas have no single outline, so the map focus is the centre of the
+    // painted cells' own centres.
+    const centre = isHexes
+      ? polygonCentroid(
+          req.body.cells.map((cell: any) => polygonCentroid(cell.points))
+        )
+      : isPolygon
       ? polygonCentroid(polygon)
       : { lat: Number(lat), lon: Number(lon) };
 
@@ -457,7 +479,10 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
       name: String(name).trim(),
       city: city ? String(city).trim() : undefined,
       serviceType: svc,
-      type: isPolygon ? "polygon" : "circle",
+      type: isHexes ? "hexes" : isPolygon ? "polygon" : "circle",
+      cells: isHexes ? req.body.cells : undefined,
+      hexes: isHexes ? req.body.hexes : undefined,
+      hexSizeKm: isHexes ? Number(req.body.hexSizeKm) || undefined : undefined,
       lat: centre.lat,
       lon: centre.lon,
       radiusKm: isPolygon ? 0 : Number(radiusKm),

@@ -32,14 +32,31 @@ export interface ServiceArea {
    * "both" is the default so areas drawn before this behave exactly as before.
    */
   serviceType?: "hyperlocal" | "intercity" | "both";
-  /** "circle" (lat/lon/radiusKm) or "polygon" (drawn boundary). */
-  type?: "circle" | "polygon";
+  /**
+   * "circle" (lat/lon/radiusKm), "polygon" (drawn boundary), or "hexes"
+   * (cells painted on a grid).
+   */
+  type?: "circle" | "polygon" | "hexes";
   /** Circle centre. Also used as the map focus for a polygon. */
   lat: number;
   lon: number;
   radiusKm: number;
   /** Ordered vertices for a polygon area. Closing vertex is implied. */
   polygon?: GeoPoint[];
+  /**
+   * One ring per painted hex.
+   *
+   * The grid itself lives in the editor; what reaches the server is just the
+   * shapes, so a point check here is the same ray cast it has always been and
+   * the server needs no idea what a hex is. `hexes` is the editor's own record
+   * of which cells are on, kept so an area can be opened and painted again.
+   *
+   * Each ring is wrapped in an object because Firestore rejects an array whose
+   * elements are themselves arrays.
+   */
+  cells?: { points: GeoPoint[] }[];
+  hexes?: { q: number; r: number }[];
+  hexSizeKm?: number;
   isActive: boolean;
   createdAt: any;
   updatedAt: any;
@@ -75,6 +92,13 @@ export const isPointInPolygon = (point: GeoPoint, polygon: GeoPoint[]): boolean 
 
 /** True when the point falls inside this area, whatever shape it is. */
 export const isPointInArea = (point: GeoPoint, area: Partial<ServiceArea>): boolean => {
+  // Painted cells: inside any one of them is inside the area. Checked before
+  // the polygon branch because a hex area carries no single outline.
+  if (area.type === "hexes" && area.cells?.length) {
+    return area.cells.some(
+      (cell) => (cell?.points?.length ?? 0) >= 3 && isPointInPolygon(point, cell.points)
+    );
+  }
   if (area.type === "polygon" && area.polygon?.length) {
     return isPointInPolygon(point, area.polygon);
   }
@@ -93,7 +117,10 @@ export type ServiceAreaInput = {
   name: string;
   city?: string;
   serviceType?: "hyperlocal" | "intercity" | "both";
-  type?: "circle" | "polygon";
+  type?: "circle" | "polygon" | "hexes";
+  cells?: { points: GeoPoint[] }[];
+  hexes?: { q: number; r: number }[];
+  hexSizeKm?: number;
   lat: number;
   lon: number;
   radiusKm?: number;
@@ -105,7 +132,8 @@ export const createServiceArea = async (
   input: ServiceAreaInput
 ): Promise<ServiceArea> => {
   const now = admin.firestore.FieldValue.serverTimestamp();
-  const type = input.type === "polygon" ? "polygon" : "circle";
+  const type =
+    input.type === "polygon" || input.type === "hexes" ? input.type : "circle";
 
   const ref = await db.collection("serviceAreas").add({
     name: input.name,
@@ -118,6 +146,9 @@ export const createServiceArea = async (
     lon: input.lon,
     radiusKm: type === "circle" ? input.radiusKm ?? 0 : 0,
     polygon: type === "polygon" ? input.polygon ?? [] : null,
+    cells: type === "hexes" ? input.cells ?? [] : null,
+    hexes: type === "hexes" ? input.hexes ?? [] : null,
+    hexSizeKm: type === "hexes" ? input.hexSizeKm ?? null : null,
     isActive: input.isActive !== false,
     createdAt: now,
     updatedAt: now,
@@ -145,6 +176,9 @@ export const updateServiceArea = async (
       | "lon"
       | "radiusKm"
       | "polygon"
+      | "cells"
+      | "hexes"
+      | "hexSizeKm"
       | "isActive"
     >
   >
