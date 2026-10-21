@@ -238,13 +238,22 @@ export const upsertCityRoute = async (routeData: {
     const fromCity = routeData.fromCity.trim();
     const toCity = routeData.toCity.trim();
 
-    // Check if route already exists (bidirectional check)
-    const existingRoute = await db
-      .collection("city_routes")
-      .where("fromCity", "==", fromCity)
-      .where("toCity", "==", toCity)
-      .limit(1)
-      .get();
+    // One row per pair, in either direction. The query here only ever matched
+    // the exact direction despite the comment, so opening "Ratlam to Jaora" and
+    // then "Jaora to Ratlam" created two rows for one leg — and closing one left
+    // the other open, so the route stayed bookable while the panel showed it
+    // closed. Lookup has always matched both ways, so the second row was pure
+    // trap.
+    const all = await db.collection("city_routes").get();
+    const a = normalizeCityLabel(fromCity);
+    const b = normalizeCityLabel(toCity);
+    const match = all.docs.find((d) => {
+      const x = d.data();
+      const f = normalizeCityLabel(x.fromCity);
+      const t = normalizeCityLabel(x.toCity);
+      return (f === a && t === b) || (f === b && t === a);
+    });
+    const existingRoute = { empty: !match, docs: match ? [match] : [] };
 
     const now = new Date();
     const firestoreData: any = {
@@ -463,4 +472,24 @@ export const resolveConfiguredCity = async (raw?: string): Promise<string | null
     c.norm.split(" ").every((w) => words.has(w))
   );
   return contained ? contained.name : null;
+};
+
+/**
+ * Does this city sit at either end of an open intercity leg?
+ *
+ * Serviceability for intercity is a property of a pair, not of a point, so an
+ * address picker checking one end at a time cannot ask the real question. This
+ * is the closest honest answer it can get: is this city connected to anywhere.
+ * The pair itself is checked when the booking is created.
+ */
+export const cityHasOpenRoute = async (rawCity?: string): Promise<boolean> => {
+  const city = await resolveConfiguredCity(rawCity);
+  if (!city) return false;
+  const want = city.trim().toLowerCase();
+  const routes = await getAllCityRoutes();
+  return routes.some(
+    (r) =>
+      String(r.fromCity).trim().toLowerCase() === want ||
+      String(r.toCity).trim().toLowerCase() === want
+  );
 };

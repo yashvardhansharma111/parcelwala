@@ -578,7 +578,9 @@ export const mapApi = {
    */
   checkServiceability: async (
     lat: number,
-    lon: number
+    lon: number,
+    serviceType?: string,
+    city?: string
   ): Promise<{
     serviceable: boolean;
     areaName?: string;
@@ -587,7 +589,11 @@ export const mapApi = {
   }> => {
     return await apiRequest("/map/serviceability", {
       method: "POST",
-      body: JSON.stringify({ lat, lon }),
+      // The service decides which question gets asked: local delivery is bound
+      // to a drawn area, intercity to an open route between two cities. Sending
+      // only a coordinate meant every address was judged as local, which refused
+      // perfectly bookable intercity addresses in towns that need no boundary.
+      body: JSON.stringify({ lat, lon, serviceType, city }),
     });
   },
 

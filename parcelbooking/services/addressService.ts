@@ -129,14 +129,16 @@ export const getAddressDetails = async (
  */
 export const checkServiceability = async (
   lat: number,
-  lon: number
+  lon: number,
+  serviceType?: string,
+  city?: string
 ): Promise<{
   serviceable: boolean;
   areaName?: string;
   blockedBy?: string;
   unconfigured?: boolean;
 }> => {
-  return await mapApi.checkServiceability(lat, lon);
+  return await mapApi.checkServiceability(lat, lon, serviceType, city);
 };
 
 /**

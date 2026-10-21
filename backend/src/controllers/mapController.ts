@@ -452,17 +452,37 @@ export const checkServiceability = async (
     if (typeof lat !== "number" || typeof lon !== "number") {
       throw createError("lat and lon are required", 400);
     }
-    // Intercity is not bounded by geometry — it runs on open city routes, and
-    // the pair is only known once both addresses are chosen. Checking a single
-    // intercity address against a drawn boundary would reject a pickup on a leg
-    // that is perfectly open.
-    if (serviceType === "intercity") {
-      res.json({ success: true, data: { serviceable: true, unconfigured: true } });
-      return;
-    }
-
     const { isLocationServiceable } = await import("../services/serviceAreaService");
-    const result = await isLocationServiceable(lat, lon, "hyperlocal");
+    const { getAllCityRoutes, cityHasOpenRoute } = await import("../services/cityService");
+
+    // Local delivery is bounded by a drawn area; intercity is not bounded by
+    // geometry at all, it runs on open city routes. Asking one question for both
+    // is what refused a Jaora address on an open Ratlam-Jaora leg: Jaora has no
+    // local boundary, and it does not need one.
+    const local = await isLocationServiceable(lat, lon, "hyperlocal");
+
+    const routesConfigured = (await getAllCityRoutes()).length > 0;
+    const intercityOk = !routesConfigured
+      ? true // nothing configured — the route list is not enforcing yet
+      : req.body.city
+      ? await cityHasOpenRoute(String(req.body.city))
+      : // Only a point, no city: a single coordinate cannot answer a question
+        // about a pair, so let it through and let booking decide.
+        true;
+
+    const svc = String(serviceType || "").toLowerCase();
+    const serviceable =
+      svc === "hyperlocal"
+        ? local.serviceable
+        : svc === "intercity"
+        ? intercityOk
+        : // No service named — an older app build. Serviceable if either service
+          // could take it, rather than refusing an address one of them serves.
+          local.serviceable || intercityOk;
+
+    const result = serviceable
+      ? { serviceable: true, areaName: local.areaName, unconfigured: local.unconfigured }
+      : { serviceable: false, blockedBy: local.blockedBy };
     res.json({ success: true, data: result });
   } catch (error: any) {
     next(error);

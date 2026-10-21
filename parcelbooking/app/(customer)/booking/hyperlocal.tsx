@@ -357,6 +357,7 @@ export default function HyperlocalScreen() {
     if (!pickupCoords || !dropCoords) return;
 
     const outside = await firstUnserviceable(
+      "hyperlocal",
       { label: "pickup", coords: pickupCoords },
       { label: "drop", coords: dropCoords }
     );

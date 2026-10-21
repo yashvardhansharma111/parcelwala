@@ -95,7 +95,8 @@ export const formatDistance = (metres: number): string =>
  * network blip here must not block a legitimate booking.
  */
 export const firstUnserviceable = async (
-  ...points: { label: string; coords: Coords | null }[]
+  serviceType: string | undefined,
+  ...points: { label: string; coords: Coords | null; city?: string }[]
 ): Promise<{ label: string; blockedBy?: string } | null> => {
   // Checked together, not in sequence: these are independent network round trips
   // and running them back to back doubled the wait on the Continue button. The
@@ -105,7 +106,12 @@ export const firstUnserviceable = async (
     points.map(async (p) => {
       if (!p.coords) return null;
       try {
-        const res = await checkServiceability(p.coords.lat, p.coords.lon);
+        const res = await checkServiceability(
+          p.coords.lat,
+          p.coords.lon,
+          serviceType,
+          p.city
+        );
         return res.serviceable ? null : { label: p.label, blockedBy: res.blockedBy };
       } catch {
         return null; // a network blip must not block a legitimate booking

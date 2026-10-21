@@ -651,6 +651,7 @@ export default function AddressPocScreen() {
   const setPickup = useBookingDraftStore((s) => s.setPickup);
   const setSenderLocation = useBookingDraftStore((s) => s.setSenderLocation);
   const setDrop = useBookingDraftStore((s) => s.setDrop);
+  const serviceType = useBookingDraftStore((s) => s.serviceType);
 
   const [savedLocations, setSavedLocations] = useState<SavedLocation[]>([]);
   const [savePickupDefault, setSavePickupDefault] = useState(false);
@@ -739,8 +740,9 @@ export default function AddressPocScreen() {
     // booking creation; checking here just stops the customer filling in parcel
     // details for an address we were never going to serve.
     const outside = await firstUnserviceable(
-      { label: "pickup", coords: pickupCoords },
-      { label: "drop", coords: dropCoords }
+      serviceType,
+      { label: "pickup", coords: pickupCoords, city: pickup?.city },
+      { label: "drop", coords: dropCoords, city: drop?.city }
     );
     if (outside) {
       Alert.alert("We're not available here", unserviceableMessage(outside));
