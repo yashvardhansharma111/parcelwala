@@ -162,11 +162,21 @@ export const verifyOtp = async (
       name?.trim()
     );
 
-    // Generate tokens
+    // Generate tokens.
+    //
+    // Whether this account can use the rider API is a different question from
+    // its primary role, and one account can answer yes to both: an admin who
+    // also signed up to ride has role "admin" and a rider profile. Resolved
+    // once here, carried in the token, and returned to the app below, so the
+    // rider routes need no lookup per request.
+    const { db: fdb } = await import("../config/firebase");
+    const isRider = (await fdb.collection("riders").doc(user.id).get()).exists;
+
     const tokenPayload = {
       uid: user.id,
       phoneNumber: user.phoneNumber,
       role: user.role,
+      isRider,
     };
 
     const accessToken = generateAccessToken(tokenPayload);
@@ -174,15 +184,6 @@ export const verifyOtp = async (
 
     // Store refresh token in Firestore
     await updateRefreshToken(user.id, refreshToken);
-
-    // Whether this account can use the rider app, which is not the same question
-    // as what its primary role is. An admin who also signed up as a rider has
-    // role "admin" and a rider profile, and judging on role alone locked that
-    // account out of both doors: the rider app refused it as "not a rider",
-    // and registration refused it as already registered.
-    const { db } = await import("../config/firebase");
-    const riderDoc = await db.collection("riders").doc(user.id).get();
-    const isRider = riderDoc.exists;
 
     res.status(200).json({
       success: true,
@@ -237,10 +238,17 @@ export const refresh = async (
     }
 
     // Generate new access token
+    // Resolved once here so the rider routes need no lookup per request. An
+    // account can be both an admin and a rider; the role says which it mainly
+    // is, this says whether the rider API applies.
+    const { db: fdb } = await import("../config/firebase");
+    const isRider = (await fdb.collection("riders").doc(user.id).get()).exists;
+
     const tokenPayload = {
       uid: user.id,
       phoneNumber: user.phoneNumber,
       role: user.role,
+      isRider,
     };
 
     const accessToken = generateAccessToken(tokenPayload);

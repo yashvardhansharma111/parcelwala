@@ -5,11 +5,13 @@
 import { Router } from "express";
 import * as riderController from "../controllers/riderController";
 import { authenticate } from "../middleware/authMiddleware";
-import { requireRole } from "../middleware/roleMiddleware";
+import { requireRider } from "../middleware/roleMiddleware";
 
 const router = Router();
 router.use(authenticate);
-router.use(requireRole("rider"));
+// Authorised by having a rider profile rather than by the primary role
+// string, so an admin who also rides is not locked out of their own profile.
+router.use(requireRider);
 
 router.get("/me", riderController.getMyProfile);
 router.patch("/me/fcm-token", riderController.saveFcmToken);

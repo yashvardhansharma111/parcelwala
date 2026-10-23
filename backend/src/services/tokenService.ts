@@ -11,6 +11,15 @@ export interface TokenPayload {
   uid: string;
   phoneNumber: string;
   role: "admin" | "customer" | "rider";
+  /**
+   * Whether this account has a rider profile.
+   *
+   * Separate from `role` because the two are different questions and one
+   * account can answer yes to both: an admin who also signed up to ride has
+   * role "admin" and a rider profile. Carried in the token so the rider routes
+   * do not have to read the database on every request.
+   */
+  isRider?: boolean;
 }
 
 /**

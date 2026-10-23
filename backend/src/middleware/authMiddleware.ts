@@ -16,6 +16,8 @@ declare global {
         uid: string;
         phoneNumber: string;
         role: "admin" | "customer" | "rider";
+        /** Has a rider profile — see TokenPayload. */
+        isRider?: boolean;
       };
     }
   }
@@ -41,6 +43,7 @@ export const optionalAuthenticate = async (
         uid: payload.uid,
         phoneNumber: payload.phoneNumber,
         role: payload.role,
+        isRider: payload.isRider,
       };
     }
   } catch {
@@ -72,6 +75,7 @@ export const authenticate = async (
       uid: payload.uid,
       phoneNumber: payload.phoneNumber,
       role: payload.role,
+      isRider: payload.isRider,
     };
 
     next();
