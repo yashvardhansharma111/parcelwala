@@ -45,6 +45,18 @@ export interface EarningTransaction {
   /** Running balance after this line. Derived on read — see getTransactionHistory. */
   balanceAfter?: number;
   direction?: "credit" | "debit";
+  /**
+   * The order this line belongs to, as the rider knows it. A booking id means
+   * nothing to them — the tracking number is what they see during the trip and
+   * what they quote when they ring up about it.
+   */
+  trackingNumber?: string;
+  /**
+   * Where the money actually went. "cash" is already in the rider's pocket and
+   * never touches the wallet; "wallet" is money the company owes and pays out.
+   * Derived here rather than in the app so both agree on one answer.
+   */
+  settledTo?: "cash" | "wallet";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -888,12 +900,33 @@ export const getTransactionHistory = async (
     );
   }
 
+  // One read per order referenced, not one per row: a day of deliveries repeats
+  // the same booking across an earning and any correction to it.
+  const bookingIds = [
+    ...new Set(snap.docs.map((d) => d.data().bookingId).filter(Boolean)),
+  ] as string[];
+  const tracking = new Map<string, string>();
+  await Promise.all(
+    bookingIds.map(async (id) => {
+      const b = await db.collection("bookings").doc(id).get();
+      const t = b.exists ? (b.data() as any)?.trackingNumber : null;
+      if (t) tracking.set(id, t);
+    })
+  );
+
   const rows = snap.docs.map((doc, i) => {
     const d = doc.data();
     const amount = Number(d.amount) || 0;
     balance += deltas[i];
 
     return {
+      trackingNumber: d.bookingId ? tracking.get(d.bookingId) : undefined,
+      settledTo:
+        d.type === "cash_earning"
+          ? ("cash" as const)
+          : EARNING_TYPES.includes(d.type)
+          ? ("wallet" as const)
+          : undefined,
       id: doc.id,
       riderId: d.riderId,
       type: d.type,
