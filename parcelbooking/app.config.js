@@ -69,6 +69,10 @@ module.exports = function (config = {}) {
   pluginMap.set('expo-web-browser', 'expo-web-browser');
 }
 
+  if (!pluginMap.has('expo-localization')) {
+    pluginMap.set('expo-localization', 'expo-localization');
+  }
+
   if (!pluginMap.has('expo-location')) {
     pluginMap.set('expo-location', [
       'expo-location',

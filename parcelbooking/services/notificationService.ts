@@ -75,10 +75,18 @@ const initializeOneSignal = (): void => {
       // You can add navigation logic here based on notification data
     });
 
-    OneSignal.Notifications.addEventListener('foregroundWillDisplay', (event: any) => {
-      // Notification received in foreground
-      // Display notification in foreground
-      event.getNotification().display();
+    // Deliberately not calling display() here.
+    //
+    // The SDK already shows the notification when this fires; preventDefault()
+    // is what suppresses it. Calling display() without preventDefault() asks for
+    // it a second time, so every push arrived twice while the app was open —
+    // once from the SDK's own display and once from this line.
+    //
+    // Showing it is what we want, so the right amount of code is none. The
+    // listener stays only to hold this note, and because it is where a tap
+    // handler would go if foreground pushes ever need one.
+    OneSignal.Notifications.addEventListener('foregroundWillDisplay', () => {
+      // Default behaviour displays it. Do not add display() back.
     });
 
     oneSignalInitialized = true;

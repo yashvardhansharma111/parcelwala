@@ -3,13 +3,14 @@
  * Handles navigation and authentication routing
  */
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { Stack, useRouter, useSegments, usePathname } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import * as Linking from 'expo-linking';
 import 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { PostHogProvider, usePostHog } from 'posthog-react-native';
 import { useAuthStore } from '../store/authStore';
 import { useAuth } from '../hooks/useAuth';
 import { Loader } from '../components/Loader';
@@ -20,7 +21,35 @@ import { isExpoGo } from '../services/notificationService';
 // Keep the splash screen visible while we fetch resources
 SplashScreen.preventAutoHideAsync();
 
-export default function RootLayout() {
+const posthogProjectToken = process.env.EXPO_PUBLIC_POSTHOG_API_KEY;
+const posthogHost = process.env.EXPO_PUBLIC_POSTHOG_HOST;
+
+function PostHogAnalytics() {
+  const posthog = usePostHog();
+  const pathname = usePathname();
+  const user = useAuthStore((state) => state.user);
+  const identifiedUserId = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (pathname) {
+      void posthog.screen(pathname);
+    }
+  }, [pathname, posthog]);
+
+  useEffect(() => {
+    if (user) {
+      void posthog.identify(user.id, { app_role: user.role });
+      identifiedUserId.current = user.id;
+    } else if (identifiedUserId.current !== null) {
+      void posthog.reset();
+      identifiedUserId.current = null;
+    }
+  }, [posthog, user]);
+
+  return null;
+}
+
+function RootLayoutContent() {
   const router = useRouter();
   const segments = useSegments();
   const pathname = usePathname();
@@ -233,6 +262,7 @@ export default function RootLayout() {
 
   return (
     <SafeAreaProvider>
+      <PostHogAnalytics />
       <Stack>
         <Stack.Screen name="index" options={{ headerShown: false }} />
         <Stack.Screen name="login/index" options={{ headerShown: false }} />
@@ -240,5 +270,32 @@ export default function RootLayout() {
       </Stack>
       <StatusBar style="auto" />
     </SafeAreaProvider>
+  );
+}
+
+export default function RootLayout() {
+  if (!posthogProjectToken || !posthogHost) {
+    throw new Error(
+      'Set EXPO_PUBLIC_POSTHOG_API_KEY and EXPO_PUBLIC_POSTHOG_HOST to enable PostHog.'
+    );
+  }
+
+  // autocapture stays off: touch autocapture is noise, and the navigation
+  // screen tracker would double-count the screens PostHogAnalytics already
+  // reports by hand.
+  //
+  // But `autocapture={false}` also switches off app lifecycle events — the
+  // provider resolves captureAppLifecycleEvents to `!captureNone` when the
+  // option is unset, so Application Opened never fired. Setting the option
+  // explicitly wins over that default, which is the only way to keep lifecycle
+  // events while leaving touches and screen autocapture off.
+  return (
+    <PostHogProvider
+      projectToken={posthogProjectToken}
+      options={{ host: posthogHost, captureAppLifecycleEvents: true }}
+      autocapture={false}
+    >
+      <RootLayoutContent />
+    </PostHogProvider>
   );
 }

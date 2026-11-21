@@ -21,7 +21,9 @@
         "EXPO_PUBLIC_FIREBASE_MEASUREMENT_ID": "G-R88Y2VM0G3",
         "EXPO_PUBLIC_API_BASE_URL": "https://parcelwalah.in",
         "ONESIGNAL_APP_ID": "c7f1124b-786d-475c-b94c-1c62ed315197",
-        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAKVn5_acAwKJNf5H-yJVlaKNUKLbZYJmk"
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAKVn5_acAwKJNf5H-yJVlaKNUKLbZYJmk",
+        "EXPO_PUBLIC_POSTHOG_API_KEY": "phc_rLMbCEUh3FXyqQ2tBtVuNEqcLPnB2ZtTrzK5u8u5vbSe",
+        "EXPO_PUBLIC_POSTHOG_HOST": "https://us.i.posthog.com"
       }
     },
     "apk": {
@@ -42,7 +44,9 @@
         "EXPO_PUBLIC_FIREBASE_MEASUREMENT_ID": "G-R88Y2VM0G3",
         "EXPO_PUBLIC_API_BASE_URL": "https://8680-49-43-0-208.ngrok-free.app",
         "ONESIGNAL_APP_ID": "c7f1124b-786d-475c-b94c-1c62ed315197",
-        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAKVn5_acAwKJNf5H-yJVlaKNUKLbZYJmk"
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAKVn5_acAwKJNf5H-yJVlaKNUKLbZYJmk",
+        "EXPO_PUBLIC_POSTHOG_API_KEY": "phc_rLMbCEUh3FXyqQ2tBtVuNEqcLPnB2ZtTrzK5u8u5vbSe",
+        "EXPO_PUBLIC_POSTHOG_HOST": "https://us.i.posthog.com"
       }
     }
   },
