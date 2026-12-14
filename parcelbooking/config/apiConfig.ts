@@ -8,7 +8,16 @@
  * - EXPO_PUBLIC_API_BASE_URL when set (.env locally, eas.json at build time)
  * - Otherwise production, so a bundle published without it still works
  */
-const PRODUCTION_API = "https://parcelwalah.in";
+/**
+ * The live backend.
+ *
+ * This is the fallback, not a last resort: EXPO_PUBLIC_API_BASE_URL is inlined
+ * from .env at bundle time, and .env on a developer machine points at an ngrok
+ * tunnel, so release bundles routinely reach this constant instead. It has to
+ * name a server that is actually serving.
+ */
+const PRODUCTION_API =
+  "https://certain-nonnah-yashvardhan-576ac1dc.cloud.mistral.run";
 
 /** ngrok tunnels, localhost and LAN IPs — only ever valid on a dev machine. */
 const isDevOnlyUrl = (url: string): boolean =>

@@ -10,7 +10,6 @@ import * as SplashScreen from 'expo-splash-screen';
 import * as Linking from 'expo-linking';
 import 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { PostHogProvider, usePostHog } from 'posthog-react-native';
 import { useAuthStore } from '../store/authStore';
 import { useAuth } from '../hooks/useAuth';
 import { Loader } from '../components/Loader';
@@ -24,19 +23,46 @@ SplashScreen.preventAutoHideAsync();
 const posthogProjectToken = process.env.EXPO_PUBLIC_POSTHOG_API_KEY;
 const posthogHost = process.env.EXPO_PUBLIC_POSTHOG_HOST;
 
+/**
+ * PostHog is loaded, not imported.
+ *
+ * posthog-react-native brings four more native modules with it — expo-device,
+ * expo-application, expo-file-system and expo-localization — and Expo's
+ * requireNativeModule throws the moment one of them is missing from the binary,
+ * at import time, before a single screen renders. A build made before analytics
+ * was added contains none of them, and `runtimeVersion` follows the app version,
+ * so every over-the-air update still reaches those installs. A static import
+ * therefore turns a one-line JS change into a launch crash for everyone who has
+ * not reinstalled.
+ *
+ * Analytics must never be able to do that. The require is allowed to fail and
+ * the app runs without it; a build that does contain the modules picks it up
+ * with no further change here.
+ */
+let PostHogProvider: React.ComponentType<any> | null = null;
+let usePostHogSafe: () => any = () => null;
+try {
+  const ph = require('posthog-react-native');
+  PostHogProvider = ph.PostHogProvider ?? null;
+  if (typeof ph.usePostHog === 'function') usePostHogSafe = ph.usePostHog;
+} catch (e) {
+  console.warn('[analytics] PostHog is not in this build; continuing without it', e);
+}
+
 function PostHogAnalytics() {
-  const posthog = usePostHog();
+  const posthog = usePostHogSafe();
   const pathname = usePathname();
   const user = useAuthStore((state) => state.user);
   const identifiedUserId = useRef<string | null>(null);
 
   useEffect(() => {
-    if (pathname) {
+    if (pathname && posthog) {
       void posthog.screen(pathname);
     }
   }, [pathname, posthog]);
 
   useEffect(() => {
+    if (!posthog) return;
     if (user) {
       void posthog.identify(user.id, { app_role: user.role });
       identifiedUserId.current = user.id;
@@ -274,10 +300,17 @@ function RootLayoutContent() {
 }
 
 export default function RootLayout() {
-  if (!posthogProjectToken || !posthogHost) {
-    throw new Error(
-      'Set EXPO_PUBLIC_POSTHOG_API_KEY and EXPO_PUBLIC_POSTHOG_HOST to enable PostHog.'
-    );
+  // Missing analytics configuration used to throw here. A throw in the root
+  // layout is a white screen on launch, and EXPO_PUBLIC_* values are inlined at
+  // bundle time — so one publish from a machine without them took the whole app
+  // down. Losing analytics is not worth losing the app: warn and carry on.
+  if (!PostHogProvider || !posthogProjectToken || !posthogHost) {
+    if (!posthogProjectToken || !posthogHost) {
+      console.warn(
+        '[analytics] EXPO_PUBLIC_POSTHOG_API_KEY / EXPO_PUBLIC_POSTHOG_HOST are unset; running without analytics.'
+      );
+    }
+    return <RootLayoutContent />;
   }
 
   // autocapture stays off: touch autocapture is noise, and the navigation
