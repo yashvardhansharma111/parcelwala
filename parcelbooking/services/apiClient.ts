@@ -25,6 +25,34 @@ interface ApiResponse<T = any> {
 }
 
 /**
+ * No request may hang forever.
+ *
+ * React Native's fetch has no timeout, and the `timeout` in apiConfig belongs
+ * to an axios instance this file never uses. A host that is simply gone — one
+ * that accepts no connection rather than refusing it — leaves the promise
+ * pending for as long as the app stays open. Startup awaits getCurrentUser()
+ * before it can render, so a single hung request held the entire app on its
+ * loading spinner, with no way out but force-quitting it.
+ *
+ * An aborted request rejects like any other failure, which callers already
+ * handle: they fall back to logged-out rather than waiting forever.
+ */
+const REQUEST_TIMEOUT_MS = 20000;
+
+const fetchWithTimeout = async (
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
  * Make API request with automatic token refresh
  */
 export const apiRequest = async <T = any>(
@@ -52,7 +80,7 @@ export const apiRequest = async <T = any>(
   try {
     // Request logging removed for production
 
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       ...options,
       headers,
       // Important for React Native
@@ -70,7 +98,7 @@ export const apiRequest = async <T = any>(
           ...headers,
           Authorization: `Bearer ${newAccessToken}`,
         };
-        const retryResponse = await fetch(url, {
+        const retryResponse = await fetchWithTimeout(url, {
           ...options,
           headers: retryHeaders,
         });
@@ -161,7 +189,7 @@ const refreshAccessToken = async (): Promise<string | null> => {
       refreshHeaders["ngrok-skip-browser-warning"] = "true";
     }
 
-    const response = await fetch(`${apiConfig.baseUrl}/auth/refresh`, {
+    const response = await fetchWithTimeout(`${apiConfig.baseUrl}/auth/refresh`, {
       method: "POST",
       headers: refreshHeaders,
       body: JSON.stringify({ refreshToken }),
@@ -630,7 +658,7 @@ export const testConnection = async (): Promise<void> => {
       testHeaders["ngrok-skip-browser-warning"] = "true";
     }
 
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: "GET",
       headers: testHeaders,
       mode: "cors",
