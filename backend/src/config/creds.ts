@@ -35,9 +35,9 @@ export const AppCreds = {
     merchantId: process.env.CGPEY_MERCHANT_ID || "",
     apiKey: process.env.CGPEY_API_KEY || "",
     secretKey: process.env.CGPEY_SECRET_KEY || "",
-    // The API host. portal.cgpey.com is the dashboard — its SPA fallback returns
-    // 200 text/html for every unknown path, which silently breaks JSON parsing.
-    baseUrl: process.env.CGPEY_BASE_URL || "https://verify.cgpey.com",
+    // KYC API host. CGPEY moved the portal from portal.cgpey.com to api.cgpey.com.
+    // Override with CGPEY_BASE_URL if they issue a different host.
+    baseUrl: process.env.CGPEY_BASE_URL || "https://api.cgpey.com",
   },
   pricing: {
     baseFare: Number(process.env.PRICING_BASE_FARE) || 30,

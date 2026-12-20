@@ -5,15 +5,13 @@
  * Contract read from the portal's own API console bundle and confirmed against
  * the live API on 2026-10-05.
  *
- *   base    https://verify.cgpey.com        <- NOT portal.cgpey.com
+ *   base    https://api.cgpey.com
  *   headers x-merchant-id, x-api-key, x-secret-key   (all three required)
  *
- * portal.cgpey.com is the dashboard. Its nginx SPA fallback answers 200
- * text/html for every unknown path, so pointing the API at that host made
- * `res.ok` true and the failure only surfaced when res.json() choked on HTML —
- * surfacing as "Verification service returned an invalid response" with the real
- * status and body thrown away. Hence the logging below: a transport-level
- * failure must say what actually came back.
+ * CGPEY retired portal.cgpey.com. The replacement host is api.cgpey.com.
+ * A wrong host often returns HTML instead of JSON, which used to surface as
+ * "Verification service returned an invalid response". The logging below keeps
+ * the real status and body when that happens.
  */
 
 import { AppCreds } from "../config/creds";
