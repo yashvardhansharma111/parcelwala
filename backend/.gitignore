@@ -1,6 +1,13 @@
 # Dependencies
 node_modules/
-package-lock.json
+
+# package-lock.json is deliberately NOT ignored.
+#
+# It pins the exact dependency tree the build was tested against, and every
+# buildpack-based host — Koyeb, Heroku, Render — refuses to install without
+# one. Ignoring it meant a deploy either failed outright ("Couldn't determine
+# Node.js package manager") or silently resolved different versions than the
+# ones this code was tested with.
 yarn.lock
 
 # Build output

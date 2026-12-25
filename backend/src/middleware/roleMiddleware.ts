@@ -55,7 +55,7 @@ export const requireSuperAdmin = (
  * Middleware factory to restrict access by role
  * @param roles Array of allowed roles
  */
-export const requireRole = (...roles: ("admin" | "customer" | "rider")[]) => {
+export const requireRole = (...roles: ("admin" | "customer" | "rider" | "partner")[]) => {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.user) {
       return res.status(401).json({

@@ -235,9 +235,22 @@ export interface Booking {
   offeredTo?: string[];
   /** Riders who turned this job down; they must never be offered it again. */
   declinedBy?: string[];
+  /** Which distance ring is being offered. 0 is the closest. */
+  dispatchWave?: number;
   assignedAt?: Date;
   offerExpiresAt?: Date;
   // COD collection by rider
+  /**
+   * Cash to collect on the merchant's behalf, on a portal order.
+   *
+   * Not the same thing as `paymentMethod: "cod"`, which means the delivery fare
+   * itself is paid in cash and the rider keeps it. This is the merchant's goods
+   * money: the rider collects it, owes every rupee of it back, and earns
+   * nothing from it. A portal order's own fee was prepaid from the merchant's
+   * wallet before the job was ever offered.
+   */
+  codAmount?: number;
+  codStage?: string | null;
   codCollected?: boolean;
   codCollectedAt?: Date;
   codCollectedBy?: string;
@@ -249,6 +262,13 @@ export interface Booking {
   pickupOtp?: string;
   dropOtp?: string;
   pickupOtpVerified?: boolean;
+  /**
+   * Whether the handover still needs the sender's OTP. Written when the rider
+   * marks Arrived, from where they actually were. Undefined on bookings that
+   * predate the rule, which are treated as requiring it.
+   */
+  pickupOtpRequired?: boolean;
+  arrivalMode?: "on_site" | "remote" | "unknown";
   dropOtpVerified?: boolean;
   dropOtpAttempts?: number;
   dropOtpResendCount?: number;
@@ -326,8 +346,11 @@ export const mapBookingDoc = (id: string, data: any): Booking => ({
   assignmentStatus: data.assignmentStatus,
   offeredTo: data.offeredTo,
   declinedBy: data.declinedBy || [],
+  dispatchWave: typeof data.dispatchWave === "number" ? data.dispatchWave : 0,
   assignedAt: data.assignedAt?.toDate?.() || data.assignedAt,
   offerExpiresAt: data.offerExpiresAt?.toDate?.() || data.offerExpiresAt,
+  codAmount: Number(data.codAmount) || 0,
+  codStage: data.codStage ?? null,
   codCollected: data.codCollected,
   codCollectedAt: data.codCollectedAt?.toDate?.() || data.codCollectedAt,
   codCollectedBy: data.codCollectedBy,
@@ -338,6 +361,8 @@ export const mapBookingDoc = (id: string, data: any): Booking => ({
   pickupOtp: data.pickupOtp,
   dropOtp: data.dropOtp,
   pickupOtpVerified: data.pickupOtpVerified === true,
+  pickupOtpRequired: data.pickupOtpRequired,
+  arrivalMode: data.arrivalMode,
   dropOtpVerified: data.dropOtpVerified === true,
   dropOtpAttempts: data.dropOtpAttempts || 0,
   dropOtpResendCount: data.dropOtpResendCount || 0,
@@ -1372,26 +1397,45 @@ export const REMOTE_PICKUP_M = 200;
 export const PICKUP_RADIUS_M = REMOTE_PICKUP_M;
 
 /**
- * Decide whether this arrival counts as on-site or remote.
+ * Decide whether this arrival counts as on-site, remote, or unprovable.
+ *
+ * Three outcomes, not two, because they earn different treatment:
+ *
+ *   on_site  — GPS puts the rider inside ARRIVAL_RADIUS_M of the pickup pin.
+ *              Presence is proven, so no OTP is asked for at all.
+ *   remote   — GPS puts them outside it. Only the sender's OTP proves they are
+ *              really there, so it is required.
+ *   unknown  — there is no pickup pin, or no usable rider fix. Nothing has been
+ *              proven, so the OTP is required. Failing closed matters: the
+ *              alternative waives the check on exactly the bookings where we
+ *              cannot see where the rider is.
  *
  * Prefers the location the rider's own heartbeat already pushed to the server over
  * coordinates supplied in this request, since the request body is the easier of the
  * two to hand-edit. Falls back to the request body when the heartbeat is stale or
- * missing (rider offline, permission denied), and treats a completely unknown
- * position as remote so the OTP is required rather than waived.
+ * missing (rider offline, permission denied).
  */
+type ArrivalProximity = {
+  distanceM: number | null;
+  /** True when the rider must present the OTP to be believed. */
+  remote: boolean;
+  mode: "on_site" | "remote" | "unknown";
+};
+
 const evaluateArrivalProximity = async (
   booking: Booking,
   riderId: string,
   riderCoords?: { lat: number; lon: number }
-): Promise<{ distanceM: number | null; remote: boolean }> => {
+): Promise<ArrivalProximity> => {
   const pickupLat = booking.pickup?.lat;
   const pickupLon = booking.pickup?.lon;
 
-  // Legacy bookings were created without pinned coordinates; there is nothing to
-  // measure against, so fall back to the old trusted-rider behaviour.
+  // No pin to measure against — older bookings, and portal orders placed from a
+  // typed one-off address. `remote: false` keeps marking Arrived as permissive as
+  // it has always been for these, but the mode says the position is unknown, so
+  // the OTP is still required before the parcel is handed over.
   if (typeof pickupLat !== "number" || typeof pickupLon !== "number") {
-    return { distanceM: null, remote: false };
+    return { distanceM: null, remote: false, mode: "unknown" };
   }
 
   const { calculateDistance } = await import("./distanceService");
@@ -1413,7 +1457,7 @@ const evaluateArrivalProximity = async (
     source = riderCoords;
   }
 
-  if (!source) return { distanceM: null, remote: true };
+  if (!source) return { distanceM: null, remote: true, mode: "unknown" };
 
   const distanceM =
     calculateDistance(
@@ -1421,8 +1465,32 @@ const evaluateArrivalProximity = async (
       { lat: pickupLat, lon: pickupLon }
     ) * 1000;
 
-  return { distanceM, remote: distanceM > ARRIVAL_RADIUS_M };
+  const remote = distanceM > ARRIVAL_RADIUS_M;
+  return { distanceM, remote, mode: remote ? "remote" : "on_site" };
 };
+
+/**
+ * Does this pickup still need the sender's code, given where the rider was?
+ *
+ * The policy lives here rather than inline, because it is a trade-off and not a
+ * fact. Waiving the code on a proven on-site arrival removes a real cost — a
+ * shop handing over forty parcels a day should not read out forty codes — but
+ * GPS proves the rider is *at the address*, not that anyone handed them
+ * anything. Inside the radius, a rider could mark a parcel collected while
+ * standing in the street, and the sender would see "Picked up".
+ *
+ * That is accepted deliberately, for every source. To restrict the waiver to
+ * portal orders — where handover happens over a counter and the shop is
+ * watching — and keep the code mandatory for app bookings between individuals,
+ * this becomes:
+ *
+ *     if (mode === "on_site" && booking.source === "Portal") return false;
+ *     return true;
+ */
+const pickupOtpStillNeeded = (
+  booking: Booking,
+  mode: "on_site" | "remote" | "unknown"
+): boolean => mode !== "on_site";
 
 export const advanceRiderTrip = async (
   bookingId: string,
@@ -1454,7 +1522,7 @@ export const advanceRiderTrip = async (
     // radius we trust the GPS fix; outside it, only the customer's OTP proves the
     // rider is genuinely there. Distance is measured server-side — a client-sent
     // distance would just be the thing we are trying to guard against.
-    const { distanceM, remote } = await evaluateArrivalProximity(
+    const { distanceM, remote, mode } = await evaluateArrivalProximity(
       booking,
       riderId,
       riderCoords
@@ -1464,23 +1532,35 @@ export const advanceRiderTrip = async (
       const expected = booking.pickupOtp;
       if (!otp || !expected || otp.trim() !== expected) {
         throw createError(
-          `You are ${Math.round(distanceM!)}m from the pickup point. Ask the customer for the Pickup OTP to mark Arrived from here.`,
+          `You are ${Math.round(distanceM!)}m from the pickup point. Ask the sender for the Pickup OTP to mark Arrived from here.`,
           428
         );
       }
     }
+
+    // Decided here, once, and written down — so the handover step never has to
+    // re-derive it from a GPS fix taken minutes later, and never asks for a
+    // second code.
+    const otpRequired = pickupOtpStillNeeded(booking, mode);
 
     await ref.update({
       riderPhase: "arrived_pickup",
       arrivedPickupAt: admin.firestore.FieldValue.serverTimestamp(),
       arrivedDistanceM: distanceM != null ? Math.round(distanceM) : null,
       arrivedViaOtp: remote,
+      arrivalMode: mode,
+      pickupOtpRequired: otpRequired,
+      // A remote arrival just proved itself with the code. That is the one OTP;
+      // the handover does not ask again.
+      ...(remote ? { pickupOtpVerified: true } : {}),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       timeline: admin.firestore.FieldValue.arrayUnion({
         status: "arrived_pickup",
         note: remote
           ? `Rider marked arrived from ${Math.round(distanceM!)}m away (OTP verified)`
-          : "Rider arrived at pickup",
+          : mode === "on_site"
+            ? `Rider arrived at pickup (${Math.round(distanceM!)}m — no OTP needed)`
+            : "Rider arrived at pickup (location unknown, OTP required to hand over)",
         actorId: riderId,
         actorRole: "rider",
         timestamp: new Date().toISOString(),
@@ -1496,21 +1576,42 @@ export const advanceRiderTrip = async (
       }).catch(() => {});
     } catch {}
   } else if (action === "verify_pickup_otp") {
-    if (phase !== "arrived_pickup") throw createError("Mark Arrived at pickup before entering OTP", 400);
-    const expected = booking.pickupOtp;
-    if (!expected || !otp || otp.trim() !== expected) {
-      // 422, not 401: this is a wrong OTP, not a bad session. A 401 here makes the
-      // app's interceptor treat a mistyped OTP as an expired token, refresh, silently
-      // retry a non-idempotent call, then log the rider out mid-delivery.
-      throw createError("Invalid pickup OTP", 422);
+    if (phase !== "arrived_pickup") throw createError("Mark Arrived at pickup before confirming pickup", 400);
+
+    // One OTP per pickup, and only when it buys something.
+    //
+    // A rider standing inside ARRIVAL_RADIUS_M of the pin has already proved
+    // they are there; asking for a code as well proves nothing and costs the
+    // sender a conversation on every order. A rider who marked Arrived from
+    // further away has just entered the code, and that was the one OTP.
+    //
+    // `pickupOtpRequired === false` is checked explicitly rather than falsily:
+    // an undefined field means the arrival predates this rule, and those must
+    // still be asked, not waived by a missing value.
+    const alreadyProven =
+      (booking as any).pickupOtpRequired === false || booking.pickupOtpVerified === true;
+
+    if (!alreadyProven) {
+      const expected = booking.pickupOtp;
+      if (!expected || !otp || otp.trim() !== expected) {
+        // 422, not 401: this is a wrong OTP, not a bad session. A 401 here makes the
+        // app's interceptor treat a mistyped OTP as an expired token, refresh, silently
+        // retry a non-idempotent call, then log the rider out mid-delivery.
+        throw createError("Invalid pickup OTP", 422);
+      }
     }
+
     await ref.update({
       pickupOtpVerified: true,
       riderPhase: "pickup_verified",
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       timeline: admin.firestore.FieldValue.arrayUnion({
-        status: "pickup_otp_verified",
-        note: "Pickup OTP verified",
+        status: "pickup_confirmed",
+        note: alreadyProven
+          ? (booking as any).pickupOtpRequired === false
+            ? "Parcel collected — rider was at the pickup point, no OTP needed"
+            : "Parcel collected — OTP already verified on arrival"
+          : "Parcel collected — pickup OTP verified",
         actorId: riderId,
         actorRole: "rider",
         timestamp: new Date().toISOString(),
@@ -1652,6 +1753,13 @@ export const updateBookingStatusByRider = async (
     if (!booking.podSignature || !booking.podSignedBy) {
       throw createError("POD signature and recipient name are required before marking Delivered", 400);
     }
+    const merchantCod = Number(booking.codAmount) || 0;
+    if (merchantCod > 0 && !booking.codCollected) {
+      throw createError(
+        `Collect ₹${merchantCod} from the customer and mark it collected before delivering`,
+        400
+      );
+    }
     if (booking.paymentMethod === "cod" && booking.paymentStatus !== "paid" && !booking.codCollected) {
       throw createError("Mark COD cash collected before delivering", 400);
     }
@@ -1736,23 +1844,49 @@ export const markCodCollectedByRider = async (
   if (booking.riderId !== riderId) {
     throw createError("You are not assigned to this booking", 403);
   }
-  if (booking.paymentMethod !== "cod") {
-    throw createError("This booking is not COD", 400);
+  const merchantCod = Number(booking.codAmount) || 0;
+  const isRiderCash = booking.paymentMethod === "cod";
+
+  if (merchantCod <= 0 && !isRiderCash) {
+    throw createError("There is no cash to collect on this booking", 400);
   }
   if (["Cancelled", "Returned"].includes(booking.status)) {
     throw createError("Cannot collect COD on a closed booking", 400);
   }
 
-  await db.collection("bookings").doc(bookingId).update({
-    codCollected: true,
-    codCollectedAt: admin.firestore.FieldValue.serverTimestamp(),
-    codCollectedBy: riderId,
-    // The cash is the rider's earning, not a float they owe back, so there is
-    // no deposit for an admin to confirm.
-    codSettlementStatus: "not_applicable",
-    paymentStatus: "paid",
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  if (merchantCod > 0) {
+    // A portal order. The money is the merchant's, so it comes off the rider's
+    // wallet the moment they take it and stays off until an operator confirms
+    // the deposit. paymentStatus is left alone — the delivery fee was paid from
+    // the merchant's wallet before this job was ever offered, and rewriting it
+    // here would claim this cash paid for the delivery.
+    await db.collection("bookings").doc(bookingId).update({
+      codCollected: true,
+      codCollectedAt: admin.firestore.FieldValue.serverTimestamp(),
+      codCollectedBy: riderId,
+      // Owed back to us, unlike a customer booking's cash fare.
+      codSettlementStatus: "pending",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    try {
+      const { debitCodCollected } = await import("./earningsService");
+      await debitCodCollected(riderId, bookingId, merchantCod);
+    } catch (e: any) {
+      console.error(`[cod] wallet debit failed for ${bookingId}:`, e.message);
+    }
+  } else {
+    await db.collection("bookings").doc(bookingId).update({
+      codCollected: true,
+      codCollectedAt: admin.firestore.FieldValue.serverTimestamp(),
+      codCollectedBy: riderId,
+      // The cash is the rider's earning, not a float they owe back, so there is
+      // no deposit for an admin to confirm.
+      codSettlementStatus: "not_applicable",
+      paymentStatus: "paid",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  }
 
   const updated = await getBookingById(bookingId);
   if (!updated) throw createError("Booking not found", 404);

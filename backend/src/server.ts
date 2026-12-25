@@ -24,7 +24,7 @@ const HOST = "0.0.0.0"; // Listen on all interfaces for device access
  * doing the work, and a missed tick simply happens on the next one.
  */
 const startBackgroundSweeps = () => {
-  const SWEEP_MS = 60_000;        // offer timeouts: 5-minute window, 1-minute resolution
+  const SWEEP_MS = 15_000;        // each rider ring lasts 30s, so the sweep has to be finer than that
   const RECONCILE_MS = 15 * 60_000; // payouts settle in minutes, not seconds
   const KYC_MS = 5 * 60_000;        // a rider waiting on KYC should not wait long
 

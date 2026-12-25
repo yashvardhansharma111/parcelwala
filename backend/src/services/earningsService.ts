@@ -238,7 +238,6 @@ export const debitCodCollected = async (
 export const settleCod = async (
   riderId: string,
   bookingId: string,
-  amount: number,
   adminId: string
 ): Promise<void> => {
   const txnId = `codsettle_${bookingId}`;
@@ -267,6 +266,18 @@ export const settleCod = async (
       "Nothing to settle: this cash was recorded as the rider's earning, not as money owed",
       400
     );
+  }
+
+  // The amount comes from the debit itself, never from the caller.
+  //
+  // It used to be passed in, and the one caller passed `booking.fare` — right
+  // for a cash fare, and badly wrong for a portal order, where the fare is the
+  // ₹45 delivery fee and the debt is the ₹250 of shop takings. A rider would
+  // have been left permanently short by the difference. Reading it back from
+  // the row that took the money is the only version that cannot drift.
+  const amount = Math.abs(Number(debit.data()?.amount) || 0);
+  if (!(amount > 0)) {
+    throw createError("The recorded cash debit has no amount to clear", 400);
   }
 
   await txnRef.set({

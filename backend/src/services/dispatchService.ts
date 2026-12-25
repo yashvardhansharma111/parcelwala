@@ -15,6 +15,20 @@ import { Booking, getBookingById } from "./bookingService";
 
 export type AssignmentStatus = "unassigned" | "offered" | "assigned" | "completed" | "no_rider";
 
+/** How long one distance ring stays open. The rider sheet uses the same 30s. */
+const WAVE_SECONDS = 30;
+
+/**
+ * Expanding rings, closest first. The last entry is whatever radius dispatch
+ * settings allow, so a 20km setting is 2km, then 5, then 10, then 20.
+ */
+const waveRadii = (maxKm: number): number[] => {
+  const cap = Math.max(maxKm, 2);
+  const steps = [2, 5, 10, 20].filter((r) => r < cap);
+  steps.push(cap);
+  return steps;
+};
+
 /**
  * Resolve approximate pickup coordinates from booking (stored on address if present)
  */
@@ -27,10 +41,60 @@ const getPickupPoint = (booking: Booking): { lat?: number; lon?: number; city?: 
   };
 };
 
+const cancelForNoRider = async (
+  bookingId: string,
+  trackingNumber?: string,
+  userId?: string
+): Promise<void> => {
+  const ref = db.collection("bookings").doc(bookingId);
+  const snap = await ref.get();
+  if (!snap.exists) return;
+  const data = snap.data() || {};
+  if (data.riderId || data.status !== "Created" || data.timeoutNotified) return;
+
+  await ref.update({
+    timeoutNotified: true,
+    assignmentStatus: "no_rider",
+    status: "Cancelled",
+    cancellationReason: "No rider accepted in time",
+    cancelledBy: "system",
+    cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
+    noRiderAvailableAt: admin.firestore.FieldValue.serverTimestamp(),
+    offeredTo: [],
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  console.log(`[Dispatch] ${bookingId} auto-cancelled — every rider ring timed out`);
+  try {
+    const { notifyAdminsNoRider } = await import("./notificationService");
+    await notifyAdminsNoRider(bookingId, trackingNumber);
+  } catch (e) {
+    console.error("[Dispatch] Failed to notify admins:", e);
+  }
+  if (userId) {
+    try {
+      const { sendNotificationToUser } = await import("./notificationService");
+      await sendNotificationToUser(userId, {
+        title: "No rider available",
+        body: `Sorry, no rider was available for booking ${trackingNumber || bookingId}. Please try booking again.`,
+        data: { type: "no_rider_available", bookingId, trackingNumber },
+      });
+    } catch {
+      /* customer push is best-effort */
+    }
+  }
+};
+
 /**
- * Offer a Created booking to nearby online riders
+ * Offer a Created booking one distance ring at a time.
+ *
+ * `advance` closes the ring that is open now (its riders count as declined)
+ * and opens the next one. A call without it, while a ring is still live, only
+ * adds a rider who just came online inside that same ring.
  */
-export const offerBookingToNearbyRiders = async (bookingId: string): Promise<void> => {
+export const offerBookingToNearbyRiders = async (
+  bookingId: string,
+  opts?: { advance?: boolean }
+): Promise<void> => {
   try {
     const booking = await getBookingById(bookingId);
     if (!booking) return;
@@ -48,49 +112,24 @@ export const offerBookingToNearbyRiders = async (bookingId: string): Promise<voi
 
     const pickup = getPickupPoint(booking);
     const nearby = await findNearbyOnlineRiders(pickup);
-
-    // Anyone who already turned this job down must not be offered it again.
-    // declineBooking re-dispatches so the order keeps moving, and without this
-    // filter the rider who just declined is still "nearby and online", so they
-    // were re-offered within a second — the offer reappearing over and over.
-    const declinedBy: string[] = booking.declinedBy || [];
-    const riderIds = nearby
-      .map((r) => r.userId)
-      .filter((id) => !declinedBy.includes(id));
-
-    if (declinedBy.length) {
-      console.log(
-        `[Dispatch] ${bookingId}: ${nearby.length} nearby, ${declinedBy.length} already declined ` +
-          `(${JSON.stringify(declinedBy)}) -> offering to ${riderIds.length}`
-      );
-    }
-
     const settings = await getDispatchSettings();
-    const offerExpiresAt = new Date(Date.now() + settings.offerTimeoutMinutes * 60 * 1000);
-
-    await db.collection("bookings").doc(bookingId).update({
-      assignmentStatus: riderIds.length > 0 ? "offered" : "unassigned",
-      offeredTo: riderIds,
-      offerExpiresAt: admin.firestore.Timestamp.fromDate(offerExpiresAt),
-      offeredAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
-    if (riderIds.length === 0) {
-      console.log(`[Dispatch] No nearby riders for booking ${bookingId}`);
-      // Notify admins later via notifications helper
-      try {
-        const { notifyAdminsNoRider } = await import("./notificationService");
-        await notifyAdminsNoRider(bookingId, booking.trackingNumber);
-      } catch (e) {
-        console.error("[Dispatch] Failed to notify admins:", e);
-      }
-      return;
-    }
-
+    const radii = waveRadii(settings.radiusKm);
     const { calculateDistance } = await import("./distanceService");
 
-    // pickup→drop trip distance (same for all riders)
+    const ranked = nearby.map((rider) => {
+      let distanceKm: number | null = null;
+      if (rider.lastLocation && pickup.lat != null && pickup.lon != null) {
+        const ageSec = (Date.now() - new Date(rider.lastLocation.updatedAt).getTime()) / 1000;
+        if (ageSec <= settings.locationStaleSeconds) {
+          distanceKm = calculateDistance(
+            { lat: rider.lastLocation.lat, lon: rider.lastLocation.lon },
+            { lat: pickup.lat, lon: pickup.lon }
+          );
+        }
+      }
+      return { rider, distanceKm };
+    });
+
     const plat = typeof booking.pickup?.lat === "number" ? booking.pickup.lat : null;
     const plon = typeof booking.pickup?.lon === "number" ? booking.pickup.lon : null;
     const dlat = typeof booking.drop?.lat === "number" ? booking.drop.lat : null;
@@ -100,37 +139,121 @@ export const offerBookingToNearbyRiders = async (bookingId: string): Promise<voi
         ? calculateDistance({ lat: plat, lon: plon }, { lat: dlat, lon: dlon })
         : null;
 
-    const { sendJobOfferNotification } = await import("./notificationService");
-    for (const riderId of riderIds) {
-      const rider = nearby.find((r) => r.userId === riderId);
-      let distKm: number | null = null;
-      if (rider?.lastLocation && pickup.lat != null && pickup.lon != null) {
-        distKm = calculateDistance(
-          { lat: rider.lastLocation.lat, lon: rider.lastLocation.lon },
-          { lat: pickup.lat!, lon: pickup.lon! }
-        );
+    const ref = db.collection("bookings").doc(bookingId);
+    let closeRing = opts?.advance === true;
+
+    const withinRing = (wave: number, declinedBy: string[], already: string[]) =>
+      ranked.filter(({ rider, distanceKm }) => {
+        if (declinedBy.includes(rider.userId) || already.includes(rider.userId)) return false;
+        // A stale fix is not a distance. It only qualifies for the outermost ring.
+        if (distanceKm == null) return wave === radii.length - 1;
+        return distanceKm <= radii[Math.min(wave, radii.length - 1)];
+      });
+
+    for (let guard = 0; guard < radii.length + 1; guard++) {
+      const now = Date.now();
+      const offerExpiresAt = new Date(now + WAVE_SECONDS * 1000);
+      const claimed = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return null;
+        const data = snap.data() || {};
+        if (data.status !== "Created" || data.riderId || data.assignmentStatus === "assigned") {
+          return null;
+        }
+        if (data.serviceType === "intercity") return null;
+
+        let wave = typeof data.dispatchWave === "number" ? data.dispatchWave : 0;
+        let declinedBy: string[] = Array.isArray(data.declinedBy) ? data.declinedBy : [];
+        const offeredTo: string[] = Array.isArray(data.offeredTo) ? data.offeredTo : [];
+        const expires = data.offerExpiresAt?.toDate?.() as Date | undefined;
+        const live = offeredTo.length > 0 && !!expires && expires.getTime() > now;
+
+        // A ring that still has time stays open. A second advance (the sweep and
+        // the rider's own timeout landing together) must not skip it.
+        if (live) {
+          const extra = withinRing(wave, declinedBy, offeredTo);
+          if (extra.length === 0) return { kind: "idle" as const };
+          tx.update(ref, {
+            offeredTo: admin.firestore.FieldValue.arrayUnion(...extra.map((r) => r.rider.userId)),
+            assignmentStatus: "offered",
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          return { kind: "joined" as const, wave, riders: extra };
+        }
+
+        if (offeredTo.length > 0) {
+          declinedBy = Array.from(new Set([...declinedBy, ...offeredTo]));
+          wave += 1;
+        } else if (closeRing) {
+          wave += 1;
+        }
+
+        if (wave >= radii.length) {
+          tx.update(ref, { dispatchWave: wave, declinedBy, offeredTo: [] });
+          return { kind: "exhausted" as const };
+        }
+
+        const chosen = withinRing(wave, declinedBy, []);
+        if (chosen.length === 0) {
+          tx.update(ref, {
+            dispatchWave: wave,
+            declinedBy,
+            offeredTo: [],
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          return { kind: "empty" as const, wave };
+        }
+
+        tx.update(ref, {
+          assignmentStatus: "offered",
+          offeredTo: chosen.map((r) => r.rider.userId),
+          declinedBy,
+          dispatchWave: wave,
+          offerExpiresAt: admin.firestore.Timestamp.fromDate(offerExpiresAt),
+          offeredAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return { kind: "offered" as const, wave, riders: chosen };
+      });
+
+      closeRing = false;
+      if (!claimed || claimed.kind === "idle") return;
+      if (claimed.kind === "exhausted") {
+        await cancelForNoRider(bookingId, booking.trackingNumber, booking.userId);
+        return;
       }
-      sendJobOfferNotification(
-        riderId,
-        {
-          id: bookingId,
-          trackingNumber: booking.trackingNumber,
-          fare: booking.fare,
-          paymentMethod: booking.paymentMethod,
-          pickup: booking.pickup,
-          drop: booking.drop,
-          parcelDetails: booking.parcelDetails,
-        },
-        distKm,
-        pickupToDropKm
-      ).catch(() => {});
+      if (claimed.kind === "empty") {
+        closeRing = true;
+        console.log(`[Dispatch] ${bookingId} wave ${claimed.wave} empty — opening the next ring`);
+        continue;
+      }
+
+      const { sendJobOfferNotification } = await import("./notificationService");
+      for (const { rider, distanceKm } of claimed.riders) {
+        sendJobOfferNotification(
+          rider.userId,
+          {
+            id: bookingId,
+            trackingNumber: booking.trackingNumber,
+            fare: booking.fare,
+            paymentMethod: booking.paymentMethod,
+            codAmount: booking.codAmount,
+            pickup: booking.pickup,
+            drop: booking.drop,
+            parcelDetails: booking.parcelDetails,
+          },
+          distanceKm,
+          pickupToDropKm
+        ).catch(() => {});
+      }
+
+      console.log(
+        `[Dispatch] ${bookingId} wave ${claimed.wave} (${radii[claimed.wave]}km) -> ${claimed.riders.length} rider(s)`
+      );
+      return;
     }
 
-    console.log(
-      `[Dispatch] Offered booking ${bookingId} to ${riderIds.length} rider(s): ${JSON.stringify(
-        riderIds
-      )}`
-    );
+    await cancelForNoRider(bookingId, booking.trackingNumber, booking.userId);
   } catch (error: any) {
     console.error(`[Dispatch] offerBookingToNearbyRiders error:`, error.message);
   }
@@ -183,9 +306,14 @@ export const declineBooking = async (
     )} offeredTo=${JSON.stringify(after.offeredTo || [])}`
   );
 
-  // Hand it on: with this rider out, look for someone else rather than leaving
-  // the booking idle until the next sweep.
-  offerBookingToNearbyRiders(bookingId).catch(() => {});
+  // The ring stays open while anyone else on it still has time. It moves out
+  // only once every rider in this ring has passed or the 30s window is over.
+  const remaining: string[] = after.offeredTo || [];
+  const expires = after.offerExpiresAt?.toDate?.() as Date | undefined;
+  const ringStillOpen = remaining.length > 0 && !!expires && expires.getTime() > Date.now();
+  if (ringStillOpen) return;
+
+  offerBookingToNearbyRiders(bookingId, { advance: true }).catch(() => {});
 };
 
 export const acceptBooking = async (bookingId: string, riderId: string): Promise<Booking> => {
@@ -360,9 +488,6 @@ export const adminUnassignRider = async (
  * Check offer timeouts and alert admin; leave jobs open for claim
  */
 export const checkOfferTimeouts = async (): Promise<void> => {
-  const settings = await getDispatchSettings();
-  const cutoff = new Date(Date.now() - settings.offerTimeoutMinutes * 60 * 1000);
-
   const snapshot = await db
     .collection("bookings")
     .where("assignmentStatus", "==", "offered")
@@ -371,49 +496,12 @@ export const checkOfferTimeouts = async (): Promise<void> => {
 
   for (const doc of snapshot.docs) {
     const data = doc.data();
-    const offeredAt = data.offeredAt?.toDate?.() || data.offerExpiresAt?.toDate?.();
-    if (!offeredAt) continue;
-    const expired =
-      data.offerExpiresAt?.toDate?.() < new Date() ||
-      offeredAt < cutoff;
-
-    if (expired && !data.timeoutNotified) {
-      // Auto-cancel rather than leaving it open indefinitely. It used to be
-      // marked no_rider and left as Created, so an unaccepted order sat in the
-      // dispatch pool forever and kept resurfacing whenever a rider came online.
-      await doc.ref.update({
-        timeoutNotified: true,
-        assignmentStatus: "no_rider",
-        status: "Cancelled",
-        cancellationReason: "No rider accepted in time",
-        cancelledBy: "system",
-        cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
-        noRiderAvailableAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-      console.log(`[Dispatch] ${doc.id} auto-cancelled — no rider accepted within the offer window`);
-      try {
-        const { notifyAdminsNoRider } = await import("./notificationService");
-        await notifyAdminsNoRider(doc.id, data.trackingNumber);
-      } catch (e) {
-        console.error("[Dispatch] timeout notify failed:", e);
-      }
-      // Notify customer
-      if (data.userId) {
-        try {
-          const { sendNotificationToUser } = await import("./notificationService");
-          await sendNotificationToUser(data.userId, {
-            title: "No rider available",
-            body: `Sorry, no rider was available for booking ${data.trackingNumber || doc.id}. Please try booking again.`,
-            data: {
-              type: "no_rider_available",
-              bookingId: doc.id,
-              trackingNumber: data.trackingNumber,
-            },
-          });
-        } catch {}
-      }
-    }
+    if (data.serviceType === "intercity" || data.riderId) continue;
+    const expires = data.offerExpiresAt?.toDate?.() as Date | undefined;
+    if (!expires || expires.getTime() > Date.now()) continue;
+    // The ring's 30s is up. Offer the next farther ring, or cancel once the
+    // outermost one has also gone unanswered.
+    await offerBookingToNearbyRiders(doc.id, { advance: true });
   }
 };
 

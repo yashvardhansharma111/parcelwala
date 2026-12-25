@@ -22,6 +22,78 @@ interface NotificationData {
 const ONESIGNAL_API_URL = "https://onesignal.com/api/v1/notifications";
 const ONESIGNAL_PLAYERS_API_URL = "https://onesignal.com/api/v1/players";
 
+const onesignalKeyAuth = (): string => {
+  const key = AppCreds.onesignal.restApiKey || "";
+  return key.startsWith("os_v2_") ? `Key ${key}` : `Basic ${key}`;
+};
+
+/**
+ * One person, one device record.
+ *
+ * OneSignal keeps every install. Logging in again does not retire the previous
+ * subscription, so a later send that targets the person (not one subscription)
+ * is delivered once per leftover install. Drop every subscription except the
+ * one the app just registered.
+ */
+export const dropStaleSubscriptions = async (
+  userId: string,
+  keepSubscriptionId: string
+): Promise<void> => {
+  const appId = AppCreds.onesignal.appId;
+  const key = AppCreds.onesignal.restApiKey;
+  if (!appId || !key || !keepSubscriptionId) return;
+
+  let subscriptions: Array<{ id?: string }> = [];
+  try {
+    const res = await axios.get(
+      `https://api.onesignal.com/apps/${appId}/users/by/external_id/${encodeURIComponent(userId)}`,
+      { headers: { Authorization: onesignalKeyAuth() }, timeout: 10000 }
+    );
+    subscriptions = res.data?.subscriptions || [];
+  } catch (e: any) {
+    if (e?.response?.status !== 404) {
+      console.warn(`[OneSignal] could not list subscriptions for ${userId}: ${e.message}`);
+    }
+    return;
+  }
+
+  for (const sub of subscriptions) {
+    if (!sub.id || sub.id === keepSubscriptionId) continue;
+    try {
+      await axios.delete(
+        `https://api.onesignal.com/apps/${appId}/subscriptions/${sub.id}`,
+        { headers: { Authorization: onesignalKeyAuth() }, timeout: 10000 }
+      );
+    } catch (e: any) {
+      if (e?.response?.status !== 404) {
+        console.warn(`[OneSignal] could not delete stale subscription: ${e.message}`);
+      }
+    }
+  }
+};
+
+/** A token OneSignal has already rejected should not stay on a user document. */
+const forgetInvalidPlayerIds = async (playerIds: string[]): Promise<void> => {
+  const unique = [...new Set(playerIds.filter(Boolean))];
+  if (unique.length === 0) return;
+  for (const playerId of unique) {
+    try {
+      const snap = await db
+        .collection("users")
+        .where("oneSignalPlayerId", "==", playerId)
+        .get();
+      for (const doc of snap.docs) {
+        await doc.ref.update({
+          oneSignalPlayerId: admin.firestore.FieldValue.delete(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      }
+    } catch (e: any) {
+      console.warn(`[OneSignal] could not clear invalid player: ${e.message}`);
+    }
+  }
+};
+
 /**
  * Create or update OneSignal player with external user ID
  * This registers the user in OneSignal so we can send notifications
@@ -45,51 +117,12 @@ const createOrUpdateOneSignalPlayer = async (
     const isExpoToken = pushToken.startsWith("ExponentPushToken[");
     
     if (isExpoToken) {
-      // Expo Push Tokens can't be used directly with OneSignal REST API
-      // OneSignal needs native FCM/APNS tokens
-      // However, we can still create a player with just the external user ID
-      // The player will be "unsubscribed" until the OneSignal SDK registers it properly
-      
-      console.log(`📝 Creating OneSignal player for user ${userId} with external user ID only`);
-      console.log(`⚠️ Note: Expo Push Token detected. Player will need OneSignal SDK to be fully subscribed.`);
-      
-      // Try to create a player with external user ID
-      // This will at least register the user in OneSignal's system
-      try {
-        const playerData: any = {
-          app_id: AppCreds.onesignal.appId,
-          external_user_id: userId, // Link Firebase UID as external user ID
-          device_type: platform === "ios" ? 0 : 1, // 0 = iOS, 1 = Android
-          // Note: We can't provide identifier (FCM token) because we only have Expo token
-          // This player will be "unsubscribed" until OneSignal SDK registers it
-        };
-
-        const response = await axios.post(
-          ONESIGNAL_PLAYERS_API_URL,
-          playerData,
-          {
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Basic ${AppCreds.onesignal.restApiKey}`,
-            },
-            timeout: 10000,
-          }
-        );
-
-        if (response.data.id) {
-          console.log(`✅ OneSignal player created/updated for user ${userId}:`, response.data.id);
-        } else {
-          console.warn(`⚠️ OneSignal player creation returned no ID for user ${userId}`);
-        }
-      } catch (apiError: any) {
-        // If player already exists, try to update it
-        if (apiError.response?.status === 400) {
-          console.log(`📝 Player might already exist for user ${userId}, attempting update...`);
-          // OneSignal will auto-update when we send notifications with external_user_id
-        } else {
-          console.error("Error creating OneSignal player:", apiError.response?.data || apiError.message);
-        }
-      }
+      // An Expo token is not an OneSignal subscription. Posting a player with
+      // only an external user id creates another dead subscription, which is
+      // how one send turned into two or three deliveries.
+      console.log(
+        `[OneSignal] Skipping player create for Expo token on ${userId}`
+      );
     } else {
       // This might be a native FCM token or OneSignal Player ID
       console.log(`📝 Registering native token/Player ID for user ${userId}`);
@@ -160,37 +193,12 @@ const createOrUpdateOneSignalPlayer = async (
           }
         }
       } else {
-        // For other token types, create player with external_user_id only
-        console.log(`📝 Creating OneSignal player with external_user_id for user ${userId}`);
-        try {
-          const playerData: any = {
-            app_id: AppCreds.onesignal.appId,
-            external_user_id: userId,
-            device_type: platform === "ios" ? 0 : 1,
-          };
-
-          const response = await axios.post(
-            ONESIGNAL_PLAYERS_API_URL,
-            playerData,
-            {
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Basic ${AppCreds.onesignal.restApiKey}`,
-              },
-              timeout: 10000,
-            }
-          );
-
-          if (response.data.id) {
-            console.log(`✅ OneSignal player created with external_user_id for user ${userId}:`, response.data.id);
-          }
-        } catch (apiError: any) {
-          if (apiError.response?.status === 400) {
-            console.log(`📝 Player might already exist for user ${userId}`);
-          } else {
-            console.error("Error creating OneSignal player:", apiError.response?.data || apiError.message);
-          }
-        }
+        // Not a OneSignal subscription id. Creating a player here with only an
+        // external user id used to add a new dead subscription on every login,
+        // and those piled up until one send arrived once per leftover.
+        console.log(
+          `[OneSignal] Skipping extra player create for ${userId} — waiting for a real subscription id`
+        );
       }
     }
     
@@ -239,8 +247,24 @@ export const saveFCMToken = async (
     
     await db.collection("users").doc(userId).update(updateData);
 
+    // The same install must not stay attached to a previous account.
+    if (isOneSignalPlayerId) {
+      const others = await db
+        .collection("users")
+        .where("oneSignalPlayerId", "==", token)
+        .get();
+      for (const doc of others.docs) {
+        if (doc.id === userId) continue;
+        await doc.ref.update({
+          oneSignalPlayerId: admin.firestore.FieldValue.delete(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      }
+      await dropStaleSubscriptions(userId, token);
+    }
+
     console.log(`✅ Push token saved for user: ${userId}`);
-    
+
     // Try to register with OneSignal (non-blocking)
     await createOrUpdateOneSignalPlayer(userId, token);
   } catch (error: any) {
@@ -279,6 +303,12 @@ const sendOneSignalNotification = async (
     if (!AppCreds.onesignal.appId || !AppCreds.onesignal.restApiKey) {
       throw createError("OneSignal credentials not configured", 500);
     }
+
+    const uniqueTargets = [...new Set(playerIdsOrExternalIds.filter(Boolean))];
+    if (uniqueTargets.length === 0) {
+      return { sent: 0, failed: 0 };
+    }
+    playerIdsOrExternalIds = uniqueTargets;
 
     const message: any = {
       app_id: AppCreds.onesignal.appId,
@@ -321,6 +351,13 @@ const sendOneSignalNotification = async (
         timeout: 10000,
       }
     );
+
+    const invalidPlayers: string[] = []
+      .concat(response.data.invalid_player_ids || [])
+      .concat(response.data.errors?.invalid_player_ids || []);
+    if (invalidPlayers.length > 0) {
+      forgetInvalidPlayerIds(invalidPlayers).catch(() => {});
+    }
 
     // Check for warnings about unsubscribed users
     if (response.data.warnings?.invalid_external_user_ids) {
@@ -500,7 +537,32 @@ export const broadcastNotification = async (
       }
     });
 
-    console.log(`[broadcastNotification] 📊 User breakdown: ${playerIds.length} users with Player IDs, ${externalUserIds.length} users with external IDs (total: ${usersSnapshot.size})`);
+    // One device, one copy.
+    //
+    // A player id belongs to an install, not to an account, so the same id can
+    // sit on two user docs — someone who signed in again under a new number, a
+    // test account on a real phone. Each doc was pushed separately, so those
+    // phones got every broadcast twice. Deduping here fixes it for the data we
+    // have now and for the data we will have later, which a one-off cleanup of
+    // the two current rows would not.
+    const uniquePlayerIds = [...new Set(playerIds)];
+    const uniqueExternalIds = [...new Set(externalUserIds)];
+
+    const droppedPlayers = playerIds.length - uniquePlayerIds.length;
+    const droppedExternals = externalUserIds.length - uniqueExternalIds.length;
+    if (droppedPlayers > 0 || droppedExternals > 0) {
+      console.log(
+        `[broadcastNotification] 🔁 Skipped ${droppedPlayers + droppedExternals} duplicate target(s) — ` +
+          `${droppedPlayers} repeated player id(s), ${droppedExternals} repeated external id(s)`
+      );
+    }
+
+    playerIds.length = 0;
+    playerIds.push(...uniquePlayerIds);
+    externalUserIds.length = 0;
+    externalUserIds.push(...uniqueExternalIds);
+
+    console.log(`[broadcastNotification] 📊 User breakdown: ${playerIds.length} devices with Player IDs, ${externalUserIds.length} users with external IDs (total: ${usersSnapshot.size})`);
 
     let totalSent = 0;
     let totalFailed = 0;
@@ -715,7 +777,7 @@ const JOB_OFFER_SOUND = "order_alert";
  */
 const sendJobOfferViaFCM = async (
   fcmToken: string,
-  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; pickup: any; drop: any; parcelDetails?: any },
+  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; codAmount?: number; pickup: any; drop: any; parcelDetails?: any },
   distanceKm?: number | null,
   pickupToDropKm?: number | null
 ): Promise<void> => {
@@ -741,6 +803,10 @@ const sendJobOfferViaFCM = async (
       trackingNumber: booking.trackingNumber ?? "",
       fare: String(booking.fare ?? ""),
       paymentMethod: booking.paymentMethod ?? "",
+      // Cash the rider will have to collect for the merchant on a portal order.
+      // Worth knowing before accepting: it is money they carry and owe back,
+      // not part of the fare.
+      codAmount: booking.codAmount ? String(booking.codAmount) : "",
       pickupCity: booking.pickup?.city ?? "",
       dropCity: booking.drop?.city ?? "",
       pickupAddress: booking.pickup?.address ?? "",
@@ -774,7 +840,7 @@ const sendJobOfferViaFCM = async (
  */
 export const sendJobOfferNotification = async (
   riderId: string,
-  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; pickup: any; drop: any; parcelDetails?: any },
+  booking: { id: string; trackingNumber?: string; fare?: number; paymentMethod?: string; codAmount?: number; pickup: any; drop: any; parcelDetails?: any },
   distanceKm?: number | null,
   pickupToDropKm?: number | null
 ): Promise<void> => {
@@ -862,4 +928,113 @@ export const notifyAdminsNoRider = async (
   } catch (error: any) {
     console.error("Error notifying admins (no rider):", error);
   }
+};
+
+// ── announcements to riders ──────────────────────────────────────────────────
+
+/**
+ * An announcement to a captain, from an operator.
+ *
+ * Deliberately NOT the data-only shape that job offers use. A job offer is
+ * data-only because the rider app draws its own rich card with Accept and
+ * Decline, and a `notification` block alongside it made Android draw a second
+ * banner that stole the channel's alert. An announcement has no card to draw:
+ * the app's handlers only act on `type === "job_offer"` and ignore everything
+ * else, so a `notification` block is displayed once by Android and nothing
+ * else touches it. That also means this works on the builds riders already
+ * have, with no app update.
+ *
+ * The cost of that choice: Android does not display a notification block while
+ * the app is in the foreground, and the rider app's foreground handler ignores
+ * anything that is not a job offer. A captain staring at the app right now will
+ * not see it until the next build teaches the handler to show announcements.
+ */
+export const sendAnnouncementToRider = async (
+  riderId: string,
+  notification: NotificationData
+): Promise<boolean> => {
+  const title = notification.title || "Parcelwalah";
+  const body = notification.body || "";
+
+  const fcmToken = await getRiderFcmToken(riderId);
+  if (fcmToken) {
+    try {
+      await admin.messaging().send({
+        token: fcmToken,
+        notification: { title, body },
+        data: {
+          // Named so the app can tell an announcement from an offer. Nothing in
+          // the current builds reads it; a future one can.
+          type: "announcement",
+          ...Object.fromEntries(
+            Object.entries(notification.data || {}).map(([k, v]) => [k, String(v)])
+          ),
+        },
+        android: {
+          priority: "normal",
+          notification: {
+            // Must match ANNOUNCEMENT_CHANNEL_ID in the rider app's
+            // notifeeService.ts. Not the job offer channel: that one loops a
+            // siren because an offer expires in thirty seconds, and "surge this
+            // evening" must not sound like one.
+            //
+            // On a build from before that channel existed, FCM falls back to
+            // the id in the rider app's manifest — which IS the job offer
+            // channel — so announcements are loud until the next rider build
+            // reaches a device. There is no way to override that from here:
+            // on Android 8+ the sound belongs to the channel, not the message.
+            channelId: "announcements",
+            priority: "default",
+          },
+        },
+      });
+      return true;
+    } catch (e: any) {
+      // A token that the device has replaced is the usual reason. Fall through
+      // to OneSignal rather than reporting a delivery that did not happen.
+      console.log(`[sendAnnouncementToRider] FCM failed for ${riderId}: ${e.message}`);
+    }
+  }
+
+  // Riders on builds from before FCM was wired up.
+  const playerId = await getUserOneSignalPlayerId(riderId);
+  if (!playerId) return false;
+  try {
+    await sendOneSignalNotification([playerId], { title, body, data: notification.data }, false);
+    return true;
+  } catch (e: any) {
+    console.log(`[sendAnnouncementToRider] OneSignal failed for ${riderId}: ${e.message}`);
+    return false;
+  }
+};
+
+/**
+ * The same announcement to many captains.
+ *
+ * Sent one at a time and counted honestly: a rider with no token on file is
+ * reported as unreachable rather than quietly folded into "sent". An operator
+ * deciding whether to also phone people needs the real number.
+ */
+export const broadcastToRiders = async (
+  riderIds: string[],
+  notification: NotificationData
+): Promise<{ sent: number; failed: number; total: number }> => {
+  const unique = [...new Set(riderIds)];
+  let sent = 0;
+
+  // Twenty at a time: enough to be quick, few enough that a large fleet does
+  // not open hundreds of sockets at once.
+  const size = 20;
+  for (let i = 0; i < unique.length; i += size) {
+    const batch = unique.slice(i, i + size);
+    const results = await Promise.all(
+      batch.map((id) => sendAnnouncementToRider(id, notification).catch(() => false))
+    );
+    sent += results.filter(Boolean).length;
+  }
+
+  console.log(
+    `[broadcastToRiders] ${sent} of ${unique.length} captains reached ("${notification.title}")`
+  );
+  return { sent, failed: unique.length - sent, total: unique.length };
 };

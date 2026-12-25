@@ -3,6 +3,25 @@
  * Centralized configuration for all sensitive keys and settings
  */
 
+/**
+ * An environment variable that has no safe default.
+ *
+ * A signing secret used to fall back to a constant written into this file.
+ * That is fine until the file is readable — then anyone can mint a token for
+ * any account, including an admin one, and nothing in the system can tell the
+ * difference. Refusing to start is the only honest behaviour: a server running
+ * on a publicly known signing key is worse than one that is down.
+ */
+const required = (name: string): string => {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(
+      `${name} is not set. It has no default — set it before starting the server.`
+    );
+  }
+  return value;
+};
+
 export const AppCreds = {
   firebase: {
     projectId: process.env.FIREBASE_PROJECT_ID || "",
@@ -15,9 +34,8 @@ export const AppCreds = {
     apiUrl: process.env.RENFLAIR_API_URL || "https://sms.renflair.in/V1.php",
   },
   auth: {
-    jwtSecret: process.env.JWT_SECRET || "super-secret-key-change-in-production",
-    jwtRefreshSecret:
-      process.env.JWT_REFRESH_SECRET || "super-refresh-secret-change-in-production",
+    jwtSecret: required("JWT_SECRET"),
+    jwtRefreshSecret: required("JWT_REFRESH_SECRET"),
     accessTokenExpiry: process.env.ACCESS_TOKEN_EXPIRY || "15m",
     refreshTokenExpiry: process.env.REFRESH_TOKEN_EXPIRY || "7d",
   },

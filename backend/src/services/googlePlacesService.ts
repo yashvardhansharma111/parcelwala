@@ -34,6 +34,59 @@ export type IndiaCitySuggestion = {
   placeId?: string;
 };
 
+/**
+ * Google's address terms run small-to-large and the last one is the country.
+ * Reading "second from the end" treated the state as the city and "India" as
+ * the state, so a Ujjain address was saved as Madhya Pradesh.
+ */
+const cityAndStateFromTerms = (
+  terms: Array<{ value?: string }>
+): { city?: string; state?: string } => {
+  const values = terms.map((t) => (t.value || "").trim()).filter(Boolean);
+  if (values.length === 0) return {};
+  const last = values[values.length - 1].toLowerCase();
+  if (last === "india" || last === "भारत") values.pop();
+  if (values.length === 0) return {};
+  if (values.length === 1) return { city: values[0] };
+  return {
+    state: values[values.length - 1],
+    city: values[values.length - 2],
+  };
+};
+
+/**
+ * In India, administrative_area_level_2 is the division ("Indore Division"),
+ * not the city. Locality is the city; level 3 is the tehsil and only a fallback.
+ */
+const cityFromComponents = (comps: any[]): string => {
+  const named = (type: string) =>
+    comps.find((c) => Array.isArray(c.types) && c.types.includes(type))?.long_name as
+      | string
+      | undefined;
+  const locality = comps.find(
+    (c) =>
+      Array.isArray(c.types) &&
+      c.types.includes("locality") &&
+      !c.types.some((t: string) => String(t).startsWith("sublocality"))
+  )?.long_name as string | undefined;
+  return locality || named("administrative_area_level_3") || named("sublocality") || "";
+};
+
+/** Names people mean when they type a few letters. Prefix matches otherwise surface hamlets first. */
+const MAJOR_CITY = new Set(
+  [
+    "mumbai", "delhi", "new delhi", "bengaluru", "bangalore", "hyderabad", "ahmedabad",
+    "chennai", "kolkata", "pune", "jaipur", "surat", "lucknow", "kanpur", "nagpur",
+    "indore", "bhopal", "ujjain", "dewas", "ratlam", "gwalior", "jabalpur", "rewa",
+    "satna", "sagar", "khandwa", "khargone", "mandsaur", "neemuch", "shajapur",
+    "patna", "ranchi", "bhubaneswar", "chandigarh", "ludhiana", "amritsar", "agra",
+    "varanasi", "meerut", "noida", "ghaziabad", "faridabad", "gurugram", "gurgaon",
+    "nashik", "aurangabad", "thane", "navi mumbai", "vadodara", "rajkot", "kota",
+    "jodhpur", "udaipur", "ajmer", "coimbatore", "madurai", "kochi", "thiruvananthapuram",
+    "visakhapatnam", "vijayawada", "guwahati", "raipur", "bilaspur", "durg",
+  ].map((n) => n.toLowerCase())
+);
+
 const getKey = () =>
   process.env.GOOGLE_MAPS_API_KEY ||
   process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ||
@@ -62,7 +115,7 @@ export const googleAddressAutocomplete = async (
   const q = query.trim();
   if (q.length < 2) return [];
 
-  const cacheKey = `gplace:ac:${q}:${limit}:${city || ""}:${
+  const cacheKey = `gplace:ac2:${q}:${limit}:${city || ""}:${
     origin ? `${origin.lat.toFixed(2)},${origin.lon.toFixed(2)}` : ""
   }`;
   const cached = cacheService.get<PlaceSuggestion[]>(cacheKey);
@@ -105,20 +158,15 @@ export const googleAddressAutocomplete = async (
   const predictions = ranked.slice(0, limit);
   const results: PlaceSuggestion[] = predictions.map((p: any) => {
     const main = p.structured_formatting?.main_text || p.description || "";
-    const secondary = p.structured_formatting?.secondary_text || "";
-    const terms = p.terms || [];
-    const cityGuess =
-      terms.length >= 2 ? terms[terms.length - 2]?.value : undefined;
-    const stateGuess =
-      terms.length >= 3 ? terms[terms.length - 1]?.value : undefined;
+    const parsed = cityAndStateFromTerms(p.terms || []);
 
     return {
       displayName: p.description,
       placeId: p.place_id,
       address: {
         name: main,
-        city: cityGuess,
-        state: secondary.includes(",") ? secondary.split(",")[0]?.trim() : stateGuess,
+        city: parsed.city,
+        state: parsed.state,
         country: "India",
       },
       source: "google" as const,
@@ -142,7 +190,7 @@ export const googleCityAutocomplete = async (
   const q = query.trim();
   if (q.length < 2) return [];
 
-  const cacheKey = `gplace:city:${q}:${limit}`;
+  const cacheKey = `gplace:city2:${q}:${limit}`;
   const cached = cacheService.get<IndiaCitySuggestion[]>(cacheKey);
   if (cached) return cached;
 
@@ -165,12 +213,16 @@ export const googleCityAutocomplete = async (
     return [];
   }
 
+  const qLower = q.toLowerCase();
   const results: IndiaCitySuggestion[] = (data.predictions || [])
-    .slice(0, limit)
+    .filter((p: any) => !(p.types || []).includes("administrative_area_level_4"))
     .map((p: any) => {
       const name = p.structured_formatting?.main_text || p.description;
       const secondary = p.structured_formatting?.secondary_text || "";
-      const state = secondary.split(",")[0]?.trim() || undefined;
+      const state = secondary
+        .split(",")
+        .map((s: string) => s.trim())
+        .find((s: string) => s && s.toLowerCase() !== "india");
       return {
         id: p.place_id || name,
         name,
@@ -178,7 +230,20 @@ export const googleCityAutocomplete = async (
         country: "India",
         placeId: p.place_id,
       };
-    });
+    })
+    .sort((a: IndiaCitySuggestion, b: IndiaCitySuggestion) => {
+      const rank = (name: string) => {
+        const n = name.toLowerCase();
+        const starts = n.startsWith(qLower);
+        if (starts && MAJOR_CITY.has(n)) return 0;
+        if (starts) return 1;
+        if (MAJOR_CITY.has(n)) return 2;
+        return 3;
+      };
+      const d = rank(a.name) - rank(b.name);
+      return d !== 0 ? d : a.name.length - b.name.length;
+    })
+    .slice(0, limit);
 
   cacheService.set(cacheKey, results, 600);
   return results;
@@ -242,10 +307,7 @@ export const googlePlaceDetails = async (
       name: r.name || find("premise", "point_of_interest") || "",
       houseNumber: find("street_number"),
       street: find("route"),
-      city:
-        find("locality") ||
-        find("administrative_area_level_2") ||
-        find("sublocality"),
+      city: cityFromComponents(comps),
       state: find("administrative_area_level_1"),
       postcode: find("postal_code"),
       country: find("country") || "India",
@@ -276,7 +338,7 @@ export const googleReverseGeocode = async (
   const key = getKey();
   if (!key) return null;
 
-  const cacheKey = `gplace:rev:${lat.toFixed(5)}:${lon.toFixed(5)}`;
+  const cacheKey = `gplace:rev2:${lat.toFixed(5)}:${lon.toFixed(5)}`;
   const cached = cacheService.get<any>(cacheKey);
   if (cached) return cached;
 
@@ -298,7 +360,17 @@ export const googleReverseGeocode = async (
     return null;
   }
 
-  const r = data.results[0];
+  // The closest result is often a house number. Its components still carry the
+  // locality, but a result that only has the division ("Indore Division") must
+  // not win over one that names the city.
+  const r =
+    (data.results as any[]).find((item) =>
+      (item.address_components || []).some(
+        (c: any) =>
+          c.types?.includes("locality") &&
+          !c.types?.some((t: string) => String(t).startsWith("sublocality"))
+      )
+    ) || data.results[0];
   const comps: any[] = r.address_components || [];
   const find = (...types: string[]) =>
     comps.find((c) => types.some((t) => c.types?.includes(t)))?.long_name;
@@ -308,11 +380,7 @@ export const googleReverseGeocode = async (
     houseNumber: find("street_number"),
     street: find("route"),
     address: r.formatted_address,
-    city:
-      find("locality") ||
-      find("administrative_area_level_2") ||
-      find("sublocality") ||
-      "",
+    city: cityFromComponents(comps),
     state: find("administrative_area_level_1") || "",
     pincode: find("postal_code") || "",
     coordinates: { lat, lon },

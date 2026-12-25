@@ -25,6 +25,15 @@ export interface Rider {
   /** Where the rider actually is now, derived from their location heartbeat.
    *  `city` stays the registered one an admin can set. */
   currentCity?: string;
+  /**
+   * Where and when the city was last looked up.
+   *
+   * Carried on the type because refreshCurrentCity throttles on it. It was
+   * written to Firestore but never mapped back out, so the throttle read
+   * undefined every time and never engaged — every heartbeat from every rider
+   * became a billed reverse-geocode.
+   */
+  currentCityAt?: { lat: number; lon: number; at?: any };
   lastLocation?: RiderLocation;
   vehicleInfo?: string;
   vehicleNumber?: string;
@@ -108,6 +117,7 @@ const mapRider = (userId: string, data: any): Rider => ({
   isOnline: data.isOnline === true,
   city: data.city,
   currentCity: data.currentCity,
+  currentCityAt: data.currentCityAt,
   lastLocation: data.lastLocation
     ? {
         lat: data.lastLocation.lat,
@@ -382,11 +392,31 @@ export const submitRiderKyc = async (
  * showed as "Current Zone" — so a rider who moved from Ratlam to Ujjain was
  * told they were still in Ratlam.
  *
- * Reverse geocoding every heartbeat would be a Google call every few seconds,
- * so this only resolves when the rider has moved a meaningful distance since
- * the last lookup, or has no detected city yet.
+ * Reverse geocoding every heartbeat would be a Google call every twelve
+ * seconds per rider, so this resolves only when the rider has moved a
+ * meaningful distance since the last attempt.
+ *
+ * The throttle keys on the last *attempt*, not the last success. It used to
+ * require both a stored position and a resolved city before it would skip:
+ *
+ *     if (last?.lat != null && rider.currentCity) { ...skip if close... }
+ *
+ * and it wrote nothing at all when the lookup produced no city. So any rider
+ * whose position would not resolve — a lookup that returned no locality, or
+ * simply Google refusing the call — never got a stored position, never
+ * satisfied the guard, and geocoded again on the very next heartbeat. For
+ * good. Seven riders were in that state, four of them online, each burning
+ * 300 geocodes an hour while standing still. That is a bill that grows with
+ * how long riders stay logged in and has nothing to do with order volume.
+ *
+ * A failed attempt is now recorded too, with a shorter cooldown so a
+ * transient failure still heals without going back to once every twelve
+ * seconds.
  */
 const CITY_REFRESH_KM = 10;
+
+/** How long to wait before trying again when a lookup produced no city. */
+const CITY_RETRY_MS = 30 * 60_000;
 
 const refreshCurrentCity = async (
   userId: string,
@@ -396,19 +426,40 @@ const refreshCurrentCity = async (
 ): Promise<void> => {
   try {
     const last = rider.currentCityAt;
-    if (last?.lat != null && rider.currentCity) {
+
+    if (last?.lat != null) {
       const moved = calculateDistance({ lat, lon }, { lat: last.lat, lon: last.lon });
-      if (moved < CITY_REFRESH_KM) return; // still in the same place
+
+      if (rider.currentCity) {
+        // Known city, and they have not gone anywhere — nothing to look up.
+        if (moved < CITY_REFRESH_KM) return;
+      } else {
+        // The last attempt found nothing. Retry on real movement, or once the
+        // cooldown is up, but never on every heartbeat.
+        // An unreadable timestamp counts as "just now", not "forever ago".
+        // Treating it as forever ago sends an unresolved or malformed stamp
+        // straight back into a lookup on every heartbeat, which is the exact
+        // storm this guard exists to stop. Distance still lets a real move
+        // through, so erring towards skipping costs nothing but a stale city.
+        const at = last.at?.toDate?.() ?? (last.at ? new Date(last.at) : null);
+        const waited = at && !isNaN(at.getTime()) ? Date.now() - at.getTime() : 0;
+        if (moved < CITY_REFRESH_KM && waited < CITY_RETRY_MS) return;
+      }
     }
 
     const { googleReverseGeocode } = await import("./googlePlacesService");
     const addr = await googleReverseGeocode(lat, lon);
     const city = addr?.city?.trim();
-    if (!city) return;
 
+    // Recorded either way. Without this the next heartbeat repeats the call.
+    //
+    // A plain Date, not serverTimestamp(): this value is read back on the very
+    // next heartbeat twelve seconds later, and a server timestamp inside a map
+    // field is not readable until it has resolved. A few seconds of clock skew
+    // is irrelevant to a thirty-minute cooldown; an unreadable one is not.
     await db.collection("riders").doc(userId).update({
-      currentCity: city,
-      currentCityAt: { lat, lon, at: admin.firestore.FieldValue.serverTimestamp() },
+      ...(city ? { currentCity: city } : {}),
+      currentCityAt: { lat, lon, at: new Date() },
     });
   } catch {
     // Never let a geocode failure break a location heartbeat.

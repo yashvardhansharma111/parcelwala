@@ -8,6 +8,8 @@ import * as userController from "../controllers/userController";
 import * as adminController from "../controllers/adminController";
 import * as notificationController from "../controllers/notificationController";
 import * as cityController from "../controllers/cityController";
+import * as partnerController from "../controllers/partnerController";
+import * as partnerAdminController from "../controllers/partnerAdminController";
 import { authenticate } from "../middleware/authMiddleware";
 import { requireRole, requireSuperAdmin } from "../middleware/roleMiddleware";
 
@@ -20,6 +22,31 @@ router.use(requireRole("admin"));
 // Admin dashboard (accessible by both super admin and co-admins)
 router.get("/dashboard", userController.getAdminDashboard);
 
+// Partner COD settlement. Reading is open to any admin; recording a hand-back
+// is the money-moving half, so it sits behind the same guard as the rest of the
+// admin surface and records who did it.
+// Order matters: /partners/topups must be declared before /partners/:merchantId,
+// or Express matches "topups" as a merchant id and the list 404s.
+router.get("/partners/topups", partnerAdminController.listTopups);
+router.post("/partners/topups/:requestId/review", partnerAdminController.reviewTopup);
+
+router.get("/partners", partnerAdminController.list);
+router.post("/partners", partnerAdminController.create);
+router.get("/partners/:merchantId", partnerAdminController.detail);
+router.patch("/partners/:merchantId", partnerAdminController.update);
+router.post("/partners/:merchantId/password", partnerAdminController.resetPassword);
+router.post("/partners/:merchantId/wallet", partnerAdminController.adjustWallet);
+router.get("/partners/:merchantId/orders", partnerAdminController.partnerOrders);
+
+router.get("/partners/:merchantId/cod", partnerController.getCodLedgerForPartner);
+router.post("/partners/:merchantId/cod/settle", partnerController.settleCodForPartner);
+
+// Rate cards set what every partner in a city is charged.
+router.get("/rate-cards", partnerAdminController.listRateCards);
+router.post("/rate-cards", partnerAdminController.saveRateCard);
+router.patch("/rate-cards/:id", partnerAdminController.saveRateCard);
+router.delete("/rate-cards/:id", partnerAdminController.deleteRateCard);
+
 // Co-admin management (Super admin only - from .env ADMIN_PHONE_NUMBER)
 router.post("/co-admins", requireSuperAdmin, adminController.appointCoAdmin);
 router.get("/co-admins", requireSuperAdmin, adminController.getAllCoAdmins);
@@ -28,6 +55,11 @@ router.delete("/co-admins/:id", requireSuperAdmin, adminController.removeCoAdmin
 // Notification management (Super admin only)
 router.post("/notifications/broadcast", requireSuperAdmin, notificationController.broadcastNotification);
 router.post("/notifications/send", requireSuperAdmin, notificationController.sendNotificationToUser);
+
+// Announcements to captains. Same guard as the customer ones — a push to the
+// whole fleet is not something a co-admin should be able to send alone.
+router.get("/notifications/riders", requireSuperAdmin, notificationController.listRiderAudience);
+router.post("/notifications/riders", requireSuperAdmin, notificationController.notifyRiders);
 
 // City management (Super admin only)
 router.post("/cities", requireSuperAdmin, cityController.createCity);

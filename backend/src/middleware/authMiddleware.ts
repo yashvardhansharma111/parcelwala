@@ -15,7 +15,7 @@ declare global {
       user?: {
         uid: string;
         phoneNumber: string;
-        role: "admin" | "customer" | "rider";
+        role: "admin" | "customer" | "rider" | "partner";
         /** Has a rider profile — see TokenPayload. */
         isRider?: boolean;
       };

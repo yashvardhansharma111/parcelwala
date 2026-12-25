@@ -9,7 +9,7 @@ import { AppCreds } from "../config/creds";
 import { createError } from "../utils/errorHandler";
 import { findDemoAccount } from "../config/demoAccounts";
 
-export type UserRole = "admin" | "customer" | "rider";
+export type UserRole = "admin" | "customer" | "rider" | "partner";
 
 export interface User {
   id: string;

@@ -22,6 +22,7 @@ import paymentRoutes from "./routes/paymentRoutes";
 import analyticsRoutes from "./routes/analyticsRoutes";
 import couponRoutes from "./routes/couponRoutes";
 import riderRoutes from "./routes/riderRoutes";
+import partnerRoutes from "./routes/partnerRoutes";
 import citiesRoutes from "./routes/citiesRoutes";
 
 const app: Express = express();
@@ -88,6 +89,7 @@ app.use("/user", userRoutes);
 app.use("/admin", adminRoutes);
 app.use("/bookings", bookingRoutes);
 app.use("/rider", riderRoutes);
+app.use("/partner", partnerRoutes);
 app.use("/map", mapRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/analytics", analyticsRoutes);

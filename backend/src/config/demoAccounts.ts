@@ -7,7 +7,7 @@ export type DemoAccount = {
   phone: string; // +91XXXXXXXXXX
   otp: string; // 6 digits
   name: string;
-  role: "admin" | "customer" | "rider";
+  role: "admin" | "customer" | "rider" | "partner";
   city?: string;
   vehicleInfo?: string;
   /** Seeded last known GPS (for nearby job matching) */

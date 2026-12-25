@@ -624,7 +624,10 @@ export const settleCod = async (req: Request, res: Response, next: NextFunction)
     const booking = await bookingService.getBookingById(id);
     if (!booking) throw createError("Booking not found", 404);
     const { settleCod: doSettle } = await import("../services/earningsService");
-    await doSettle(booking.riderId!, id, booking.fare || 0, req.user!.uid);
+    // No amount passed: settleCod reads it from the debit it is clearing, so a
+    // portal order's cash (the shop's takings) cannot be settled at the value
+    // of its delivery fee.
+    await doSettle(booking.riderId!, id, req.user!.uid);
     res.json({ success: true, message: "COD marked as settled" });
   } catch (error) {
     next(error);
