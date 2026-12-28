@@ -498,7 +498,7 @@ export const createServiceArea = async (req: Request, res: Response, next: NextF
 export const updateServiceArea = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, city, lat, lon, radiusKm, isActive, serviceType } = req.body;
+    const { name, city, lat, lon, radiusKm, isActive, serviceType, type, polygon, cells, hexes, hexSizeKm } = req.body;
     const updates: any = {};
     if (name != null) updates.name = String(name).trim();
     if (city != null) updates.city = String(city).trim();
@@ -509,7 +509,71 @@ export const updateServiceArea = async (req: Request, res: Response, next: NextF
     if (lon != null) updates.lon = Number(lon);
     if (radiusKm != null) updates.radiusKm = Number(radiusKm);
     if (isActive != null) updates.isActive = Boolean(isActive);
-    const { updateServiceArea: updateArea } = await import("../services/serviceAreaService");
+
+    // Geometry edits from the admin boundary editor. These used to be
+    // silently dropped here, so a redrawn polygon/hex boundary appeared to
+    // save but never persisted.
+    const numericPoint = (p: any) =>
+      Number.isFinite(p?.lat) && Number.isFinite(p?.lon);
+    if (type != null) {
+      if (!["circle", "polygon", "hexes"].includes(String(type))) {
+        throw createError("type must be circle, polygon or hexes", 400);
+      }
+      updates.type = String(type);
+    }
+    if (polygon != null) {
+      if (!Array.isArray(polygon) || polygon.length < 3 || polygon.some((p: any) => !numericPoint(p))) {
+        throw createError("A drawn zone needs at least 3 numeric points", 400);
+      }
+      updates.polygon = polygon.map((p: any) => ({ lat: Number(p.lat), lon: Number(p.lon) }));
+    }
+    if (cells != null) {
+      const badCell =
+        !Array.isArray(cells) ||
+        cells.length === 0 ||
+        cells.some(
+          (cell: any) =>
+            !Array.isArray(cell?.points) ||
+            cell.points.length < 3 ||
+            cell.points.some((p: any) => !numericPoint(p))
+        );
+      if (badCell) throw createError("Each cell needs at least 3 numeric points", 400);
+      updates.cells = cells.map((cell: any) => ({
+        points: cell.points.map((p: any) => ({ lat: Number(p.lat), lon: Number(p.lon) })),
+      }));
+    }
+    if (hexes != null) {
+      if (
+        !Array.isArray(hexes) ||
+        hexes.some((h: any) => !Number.isFinite(h?.q) || !Number.isFinite(h?.r))
+      ) {
+        throw createError("hexes must be an array of {q, r} numbers", 400);
+      }
+      updates.hexes = hexes.map((h: any) => ({ q: Number(h.q), r: Number(h.r) }));
+    }
+    if (hexSizeKm != null) {
+      if (!Number.isFinite(Number(hexSizeKm)) || Number(hexSizeKm) <= 0) {
+        throw createError("hexSizeKm must be a positive number", 400);
+      }
+      updates.hexSizeKm = Number(hexSizeKm);
+    }
+
+    const { updateServiceArea: updateArea, polygonCentroid } = await import("../services/serviceAreaService");
+    // Keep the stored centre (map focus) in step with an edited outline,
+    // the same way create does; a polygon/hex area carries no radius.
+    if (updates.polygon) {
+      const centre = polygonCentroid(updates.polygon);
+      updates.lat = centre.lat;
+      updates.lon = centre.lon;
+      updates.radiusKm = 0;
+    } else if (updates.cells) {
+      const centre = polygonCentroid(
+        updates.cells.map((cell: any) => polygonCentroid(cell.points))
+      );
+      updates.lat = centre.lat;
+      updates.lon = centre.lon;
+      updates.radiusKm = 0;
+    }
     await updateArea(id, updates);
     res.json({ success: true, message: "Service area updated" });
   } catch (error) {
